@@ -17,8 +17,14 @@
 package eu.europa.ec.eudi.wallet.issue.openid4vci
 
 import android.content.Context
+import com.nimbusds.jose.jwk.Curve
+import com.nimbusds.jwt.SignedJWT
+import eu.europa.ec.eudi.openid4vci.AuthorizeIssuanceConfig
 import eu.europa.ec.eudi.openid4vci.CIAuthorizationServerMetadata
 import eu.europa.ec.eudi.openid4vci.ClientAuthentication
+import eu.europa.ec.eudi.openid4vci.ClientAttestationJWT
+import eu.europa.ec.eudi.openid4vci.PositiveDuration
+import eu.europa.ec.eudi.openid4vci.ProvisionClientAttestation
 import eu.europa.ec.eudi.openid4vci.CredentialConfigurationIdentifier
 import eu.europa.ec.eudi.openid4vci.CredentialIssuerId
 import eu.europa.ec.eudi.openid4vci.CredentialIssuerMetadata
@@ -34,6 +40,7 @@ import eu.europa.ec.eudi.openid4vci.HttpsUrl
 import eu.europa.ec.eudi.openid4vci.JwsAlgorithm
 import eu.europa.ec.eudi.openid4vci.ParUsage
 import eu.europa.ec.eudi.openid4vci.ProofsConfig
+import eu.europa.ec.eudi.openid4vci.RsaConfig
 import eu.europa.ec.eudi.openid4vci.Signer
 import eu.europa.ec.eudi.openid4vci.clientAttestationPOPJWSAlgs
 import eu.europa.ec.eudi.wallet.document.format.DocumentFormat
@@ -44,6 +51,8 @@ import eu.europa.ec.eudi.wallet.issue.openid4vci.CredentialConfigurationFilter.C
 import eu.europa.ec.eudi.wallet.issue.openid4vci.OpenId4VciManager.Companion.TAG
 import eu.europa.ec.eudi.wallet.issue.openid4vci.OpenId4VciManager.IssuanceProofProfile.ProofType as IssuanceProofType
 import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.DPopConfig
+import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.DPopSigner
+import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.KeyAttestedSecureAreaDpopSigner
 import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.SecureAreaDpopSigner
 import eu.europa.ec.eudi.wallet.internal.d
 import eu.europa.ec.eudi.wallet.internal.e
@@ -60,6 +69,7 @@ import com.nimbusds.jose.JWSAlgorithm
 import com.nimbusds.jose.jwk.JWK
 import org.multipaz.crypto.Algorithm
 import java.net.URI
+import java.time.Clock
 import eu.europa.ec.eudi.openid4vci.DPoPConfig as VciDPoPConfig
 import eu.europa.ec.eudi.openid4vci.ProvisionDPoPSigner as VciProvisionDPoPSigner
 
@@ -91,14 +101,49 @@ internal class IssuerCreator(
     private val issuerRegistration: IssuerRegistrationResolver? = null,
 ) {
 
+    // Wallet-initiated issuance re-resolves the metadata with this policy. A policy derived from
+    // issuer trust is only honoured there alongside registration validation, as before; one set
+    // explicitly on the config always is.
+    private val walletInitiatedMetadataPolicy: IssuerMetadataPolicy
+        get() = if (issuerRegistrationEnabled || config.issuerMetadataPolicy != null) {
+            issuerMetadataPolicy
+        } else {
+            IssuerMetadataPolicy.IgnoreSigned
+        }
+
     internal var clientAttestationPopKeyId: String? = null
         private set
 
-    internal var dpopKeyAlias: String? = null
-        private set
+    private var dpopSigner: DPopSigner? = null
+
+    internal val dpopKeyAlias: String?
+        get() = when (val signer = dpopSigner) {
+            is SecureAreaDpopSigner -> signer.keyInfo.alias
+            is KeyAttestedSecureAreaDpopSigner -> signer.keyInfo.alias
+            else -> null
+        }
 
     internal lateinit var clientAuthentication: ClientAuthentication
         private set
+
+    internal suspend fun currentDpopJkt(): String? {
+        val alias = dpopKeyAlias ?: return null
+        return dpopJktFromAlias(alias)
+    }
+
+    internal suspend fun dpopJktFromAlias(alias: String): String? {
+        val secureArea = when (val cfg = config.dpopConfig) {
+            DPopConfig.Disabled -> return null
+            DPopConfig.Default -> DPopConfig.Default.make(context).secureArea
+            is DPopConfig.Custom -> cfg.secureArea
+            is DPopConfig.KeyAttested -> cfg.secureArea
+        }
+        val keyInfo = runCatching {
+            secureArea.getKeyInfo(alias)
+        }.getOrNull() ?: return null
+        val jwk = JWK.parse(keyInfo.publicKey.toJwk().toString())
+        return jwk.computeThumbprint().toString()
+    }
 
     /**
      * Creates an [Issuer] from the given [Offer]. A registration outcome already carried by the offer
@@ -109,6 +154,31 @@ internal class IssuerCreator(
     suspend fun createIssuer(offer: Offer): IssuerCreation =
         doCreateIssuer(offer.credentialOffer, offer.issuerRegistration)
 
+    suspend fun createIssuerWithAttestation(
+        issuerUrl: String,
+        attestationJWT: SignedJWT,
+        walletWiaPopSigner: Signer<JWK>,
+        credentialConfigurationIdentifiers: List<CredentialConfigurationIdentifier>,
+        existingDpopKeyAlias: String? = null,
+    ): Issuer {
+        val authorizationServerMetadata = CredentialIssuerId(issuerUrl)
+            .map { getIssuerMetadata(it).second.first() }
+            .getOrThrow()
+
+        return Issuer.makeWalletInitiated(
+            config = config.toOpenId4VCIConfigWithAttestation(
+                authorizationServerMetadata,
+                attestationJWT,
+                walletWiaPopSigner,
+                existingDpopKeyAlias,
+            ),
+            credentialIssuerId = CredentialIssuerId(issuerUrl).getOrThrow(),
+            credentialConfigurationIdentifiers = credentialConfigurationIdentifiers,
+            httpClient = ktorHttpClientFactory()
+            // Since 0.30.0 makeWalletInitiated also yields the registration policy
+            // violations; take the issuer, as doCreateIssuer does.
+        ).getOrThrow().first
+    }
     /**
      * Creates an [Issuer] from the given [CredentialConfigurationIdentifier]s.
      * @param issuerUrl The issuer URL.
@@ -150,6 +220,17 @@ internal class IssuerCreator(
             ?: throw IllegalStateException("No suitable configuration found")
 
         return doCreateIssuer(credentialIssuerId, listOf(configurationId))
+    }
+
+    private suspend fun getIssuerMetadata(credentialIssuerId: CredentialIssuerId): Pair<CredentialIssuerMetadata, List<CIAuthorizationServerMetadata>> {
+        return try {
+            ktorHttpClientFactory().use {
+                Issuer.metaData(it, credentialIssuerId, issuerMetadataPolicy)
+            }
+        } catch (e: Throwable) {
+            logger?.logIssuerMetadataFailure(TAG, issuerMetadataPolicy, e)
+            throw e
+        }
     }
 
 
@@ -217,6 +298,7 @@ internal class IssuerCreator(
             IssuerCreation(issuer, evaluatedRegistration)
         } catch (e: Throwable) {
             httpClient.close()
+            logger?.logIssuerMetadataFailure(TAG, walletInitiatedMetadataPolicy, e)
             logger?.e(TAG, "Failed to create wallet-initiated issuer", e)
             throw e
         }
@@ -244,7 +326,7 @@ internal class IssuerCreator(
                         .map {
                             clientAttestationPopKeyId = it.keyInfo.alias
                             with(it) {
-                                walletAttestationsProvider.toClientAuthentication(type.clientId).getOrThrow()
+                                walletAttestationsProvider.toClientAuthentication().getOrThrow()
                             }
                         }.getOrThrow()
                 }
@@ -301,7 +383,7 @@ internal class IssuerCreator(
                             return SecureAreaDpopSigner.fromExistingKey(
                                 resolvedConfig, existingDpopKeyAlias, logger
                             ).also {
-                                dpopKeyAlias = it.keyInfo.alias
+                                dpopSigner = it
                             }
                         }
                     }
@@ -313,7 +395,53 @@ internal class IssuerCreator(
                             return SecureAreaDpopSigner(
                                 resolvedConfig, listOf(signingAlg), logger
                             ).also {
-                                dpopKeyAlias = it.keyInfo.alias
+                                dpopSigner = it
+                            }
+                        }
+                    }
+                }
+
+                DPoPUsage.IfSupported(VciDPoPConfig(provisionDPoPSigner))
+            }
+
+            is DPopConfig.KeyAttested -> {
+                val cfg = dpopConfig as DPopConfig.KeyAttested
+                val signingAlg = cfg.secureArea.supportedAlgorithms
+                    .firstOrNull { it.isSigning && it.joseAlgorithmIdentifier != null }
+                    ?: throw IllegalStateException("No signing algorithm available for DPoP")
+
+                val provisionDPoPSigner = if (existingDpopKeyAlias != null) {
+                    // Re-issuance: reuse the existing DPoP key bound to the access token
+                    object : VciProvisionDPoPSigner {
+                        override val popAlgorithm = JwsAlgorithm(signingAlg.joseAlgorithmIdentifier!!)
+                        override suspend fun invoke(authorizationServer: HttpsUrl): Signer<JWK> {
+                            val reuseConfig = DPopConfig.Custom(
+                                secureArea = cfg.secureArea,
+                                createKeySettingsBuilder = {
+                                    error("Existing DPoP keys do not require create-key settings")
+                                },
+                                keyUnlockDataProvider = cfg.keyUnlockDataProvider,
+                            )
+                            return SecureAreaDpopSigner.fromExistingKey(
+                                reuseConfig, existingDpopKeyAlias, logger
+                            ).also {
+                                dpopSigner = it
+                            }
+                        }
+                    }
+                } else {
+                    // Normal issuance: provisional key until the token endpoint nonce is known,
+                    // then a nonce-bound key-attested key.
+                    object : VciProvisionDPoPSigner {
+                        override val popAlgorithm = JwsAlgorithm(signingAlg.joseAlgorithmIdentifier!!)
+                        override suspend fun invoke(authorizationServer: HttpsUrl): Signer<JWK> {
+                            val provisionalConfig = DPopConfig.Default.make(context)
+                            val provisionalSigner =
+                                SecureAreaDpopSigner(provisionalConfig, listOf(signingAlg), logger)
+                            return KeyAttestedSecureAreaDpopSigner(
+                                provisionalSigner, cfg, listOf(signingAlg), logger
+                            ).also {
+                                dpopSigner = it
                             }
                         }
                     }
@@ -323,7 +451,7 @@ internal class IssuerCreator(
             }
         }
 
-        if (issuerRegistrationEnabled && issuerMetadataPolicy !is IssuerMetadataPolicy.RequireSigned) {
+        if (issuerRegistrationEnabled && this@IssuerCreator.issuerMetadataPolicy !is IssuerMetadataPolicy.RequireSigned) {
             logger?.i(
                 TAG,
                 "issuer registration validation is enabled but signed issuer metadata is not " +
@@ -331,7 +459,7 @@ internal class IssuerCreator(
             )
         }
         if (issuerRegistrationEnabled &&
-            issuerMetadataPolicy is IssuerMetadataPolicy.RequireSigned &&
+            this@IssuerCreator.issuerMetadataPolicy is IssuerMetadataPolicy.RequireSigned &&
             issuerRegistration == null
         ) {
             logger?.i(
@@ -343,7 +471,7 @@ internal class IssuerCreator(
         }
 
         val registrationCertificatePolicy = issuerRegistration
-            ?.takeIf { issuerMetadataPolicy is IssuerMetadataPolicy.RequireSigned }
+            ?.takeIf { this@IssuerCreator.issuerMetadataPolicy is IssuerMetadataPolicy.RequireSigned }
             ?.let { resolver ->
                 issuerRegistrationCertificatePolicy(
                     resolver = resolver,
@@ -366,8 +494,131 @@ internal class IssuerCreator(
                 else -> ParUsage.IfSupported()
             },
             proofs = issuanceProofProfile.toProofsConfig(),
-            issuerMetadataPolicy = issuerMetadataPolicy,
+            issuerMetadataPolicy = walletInitiatedMetadataPolicy,
             registrationCertificatePolicy = registrationCertificatePolicy,
+        )
+    }
+    private suspend fun OpenId4VciManager.Config.toOpenId4VCIConfigWithAttestation(
+        authorizationServerMetadata: CIAuthorizationServerMetadata,
+        attestationJWT: SignedJWT,
+        walletWiaPopSigner: Signer<JWK>,
+        existingDpopKeyAlias: String? = null,
+    ): OpenId4VCIConfig {
+        // Build attestation-based client authentication from the externally supplied wallet
+        // instance attestation JWT and its PoP signer, wrapped in the openid4vci 0.12.1
+        // ProvisionClientAttestation abstraction (see WalletAttestationKey.toClientAuthentication
+        // for the provider-driven equivalent used by the normal issuance path).
+        //
+        // In attestation-based client authentication the request `client_id` (and the client
+        // attestation PoP `iss`) must equal the client attestation's `sub`; using the configured
+        // clientAuthenticationType.clientId instead makes the issuer reject the request with
+        // "Invalid client id". Derive the client id from the attestation itself.
+        val clientId = requireNotNull(attestationJWT.jwtClaimsSet.subject) {
+            "Client attestation JWT is missing the 'sub' (client id) claim"
+        }
+        val attestationAlgorithm = JwsAlgorithm(attestationJWT.header.algorithm.name)
+        val provisionClientAttestation = object : ProvisionClientAttestation {
+            override val algorithm: JwsAlgorithm = attestationAlgorithm
+            override val popAlgorithm: JwsAlgorithm = attestationAlgorithm
+
+            override suspend fun invoke(
+                authorizationServer: HttpsUrl,
+                preferredClientStatusPeriod: PositiveDuration?,
+            ): ProvisionClientAttestation.Provisioned =
+                ProvisionClientAttestation.Provisioned(
+                    clientAttestation = ClientAttestationJWT(attestationJWT.serialize()),
+                    popSigner = walletWiaPopSigner,
+                )
+        }
+        val auth = ClientAuthentication.AttestationBased(
+            id = clientId,
+            provisionClientAttestation = provisionClientAttestation,
+        )
+        // Keep issuer-level state aligned with normal issuance path; downstream response
+        // processing relies on this for metadata/re-issuance handling.
+        clientAuthentication = auth
+
+        val dPoPUsage = when (dpopConfig) {
+            DPopConfig.Disabled -> DPoPUsage.Never
+
+            DPopConfig.Default, is DPopConfig.Custom -> {
+                val resolvedConfig = when (dpopConfig) {
+                    DPopConfig.Default -> DPopConfig.Default.make(context)
+                    is DPopConfig.Custom -> dpopConfig
+                    else -> error("unreachable")
+                }
+                val signingAlg = resolvedConfig.secureArea.supportedAlgorithms
+                    .firstOrNull { it.isSigning && it.joseAlgorithmIdentifier != null }
+                    ?: throw IllegalStateException("No signing algorithm available for DPoP")
+                val provisionDPoPSigner = if (existingDpopKeyAlias != null) {
+                    object : VciProvisionDPoPSigner {
+                        override val popAlgorithm = JwsAlgorithm(signingAlg.joseAlgorithmIdentifier!!)
+                        override suspend fun invoke(authorizationServer: HttpsUrl): Signer<JWK> =
+                            SecureAreaDpopSigner.fromExistingKey(resolvedConfig, existingDpopKeyAlias, logger)
+                                .also { dpopSigner = it }
+                    }
+                } else {
+                    object : VciProvisionDPoPSigner {
+                        override val popAlgorithm = JwsAlgorithm(signingAlg.joseAlgorithmIdentifier!!)
+                        override suspend fun invoke(authorizationServer: HttpsUrl): Signer<JWK> =
+                            SecureAreaDpopSigner(resolvedConfig, listOf(signingAlg), logger)
+                                .also { dpopSigner = it }
+                    }
+                }
+                DPoPUsage.IfSupported(VciDPoPConfig(provisionDPoPSigner))
+            }
+
+            is DPopConfig.KeyAttested -> {
+                val cfg = dpopConfig as DPopConfig.KeyAttested
+                val signingAlg = cfg.secureArea.supportedAlgorithms
+                    .firstOrNull { it.isSigning && it.joseAlgorithmIdentifier != null }
+                    ?: throw IllegalStateException("No signing algorithm available for DPoP")
+                val provisionDPoPSigner = if (existingDpopKeyAlias != null) {
+                    object : VciProvisionDPoPSigner {
+                        override val popAlgorithm = JwsAlgorithm(signingAlg.joseAlgorithmIdentifier!!)
+                        override suspend fun invoke(authorizationServer: HttpsUrl): Signer<JWK> {
+                            val reuseConfig = DPopConfig.Custom(
+                                secureArea = cfg.secureArea,
+                                createKeySettingsBuilder = {
+                                    error("Existing DPoP keys do not require create-key settings")
+                                },
+                                keyUnlockDataProvider = cfg.keyUnlockDataProvider,
+                            )
+                            return SecureAreaDpopSigner.fromExistingKey(reuseConfig, existingDpopKeyAlias, logger)
+                                .also { dpopSigner = it }
+                        }
+                    }
+                } else {
+                    object : VciProvisionDPoPSigner {
+                        override val popAlgorithm = JwsAlgorithm(signingAlg.joseAlgorithmIdentifier!!)
+                        override suspend fun invoke(authorizationServer: HttpsUrl): Signer<JWK> {
+                            val provisionalConfig = DPopConfig.Default.make(context)
+                            val provisionalSigner =
+                                SecureAreaDpopSigner(provisionalConfig, listOf(signingAlg), logger)
+                            return KeyAttestedSecureAreaDpopSigner(
+                                provisionalSigner, cfg, listOf(signingAlg), logger
+                            ).also { dpopSigner = it }
+                        }
+                    }
+                }
+                DPoPUsage.IfSupported(VciDPoPConfig(provisionDPoPSigner))
+            }
+        }
+
+        return OpenId4VCIConfig(
+            clientAuthentication = auth,
+            authFlowRedirectionURI = URI.create(authFlowRedirectionURI),
+            encryptionSupportConfig = responseEncryptionConfig,
+            supportedCredentialReusePolicies = supportedCredentialReusePolicies,
+            dPoPUsage = dPoPUsage,
+            parUsage = when (parUsage) {
+                OpenId4VciManager.Config.ParUsage.IF_SUPPORTED -> ParUsage.IfSupported()
+                OpenId4VciManager.Config.ParUsage.REQUIRED -> ParUsage.Required()
+                OpenId4VciManager.Config.ParUsage.NEVER -> ParUsage.Never
+                else -> ParUsage.IfSupported()
+            },
+            proofs = issuanceProofProfile.toProofsConfig(),
+            issuerMetadataPolicy = walletInitiatedMetadataPolicy,
         )
     }
 }

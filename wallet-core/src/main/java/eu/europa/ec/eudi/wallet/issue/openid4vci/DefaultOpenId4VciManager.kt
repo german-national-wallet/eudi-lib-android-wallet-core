@@ -19,6 +19,10 @@ package eu.europa.ec.eudi.wallet.issue.openid4vci
 import android.content.Context
 import android.net.Uri
 import androidx.core.net.toUri
+import com.nimbusds.jose.jwk.JWK
+import com.nimbusds.jwt.SignedJWT
+import eu.europa.ec.eudi.openid4vci.AccessToken
+import eu.europa.ec.eudi.openid4vci.AuthorizedRequest
 import eu.europa.ec.eudi.openid4vci.CredentialConfigurationIdentifier
 import eu.europa.ec.eudi.openid4vci.CredentialIdentifier
 import eu.europa.ec.eudi.openid4vci.CredentialIssuanceError
@@ -30,6 +34,9 @@ import eu.europa.ec.eudi.openid4vci.DeferredIssuer
 import eu.europa.ec.eudi.openid4vci.Issuer
 import eu.europa.ec.eudi.openid4vci.IssuerMetadataPolicy
 import eu.europa.ec.eudi.openid4vci.SubmissionOutcome
+import eu.europa.ec.eudi.openid4vci.SignFunction
+import eu.europa.ec.eudi.openid4vci.SignOperation
+import eu.europa.ec.eudi.openid4vci.Signer
 import eu.europa.ec.eudi.wallet.document.DeferredDocument
 import eu.europa.ec.eudi.wallet.document.DocumentId
 import eu.europa.ec.eudi.wallet.document.DocumentManager
@@ -63,10 +70,14 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.Json
 import org.multipaz.storage.Storage
 import org.multipaz.storage.android.AndroidStorage
 import java.io.File
+import java.security.PrivateKey
+import java.security.SecureRandom
+import java.security.Signature
 import java.util.concurrent.CancellationException
 import java.util.concurrent.Executor
 
@@ -99,10 +110,12 @@ internal class DefaultOpenId4VciManager(
             .wrappedWithContentNegotiation()
 
     private val issuerMetadataPolicy: IssuerMetadataPolicy
-        get() = issuerTrustConfig?.issuerMetadataPolicy ?: IssuerMetadataPolicy.IgnoreSigned
+        get() = config.issuerMetadataPolicy
+            ?: issuerTrustConfig?.issuerMetadataPolicy
+            ?: IssuerMetadataPolicy.IgnoreSigned
 
     private val offerResolver: OfferResolver by lazy {
-        OfferResolver(config, httpClientFactory, issuerMetadataPolicy)
+        OfferResolver(config, httpClientFactory, issuerMetadataPolicy, logger)
     }
     internal val issuerCreator: IssuerCreator by lazy {
         IssuerCreator(context, config, httpClientFactory, walletProvider, walletAttestationKeyManager, logger, issuerMetadataPolicy, issuerRegistrationEnabled, issuerRegistration)
@@ -132,7 +145,7 @@ internal class DefaultOpenId4VciManager(
                 issuer = it,
                 policy = issuerMetadataPolicy
             ).getOrThrow()
-        }
+        }.onFailure { logger?.logIssuerMetadataFailure(TAG, issuerMetadataPolicy, it) }
     }
 
     @Deprecated("Use issueDocumentByConfigurationIdentifiers that accepts a list of identifiers")
@@ -163,13 +176,120 @@ internal class DefaultOpenId4VciManager(
             try {
                 val (issuer, issuerRegistration) = issuerCreator.createIssuer(
                     issuerUrl,
-                    credentialConfigurationIds.map{ id -> CredentialConfigurationIdentifier(id) }
+                    credentialConfigurationIds.map { id -> CredentialConfigurationIdentifier(id) }
                 )
                 val offer = Offer(issuer.credentialOffer, issuerRegistration)
                 doIssue(issuer, offer, txCode, listener, userTriggered = true)
             } catch (e: Throwable) {
                 listener(failure(e))
                 coroutineScope.cancel("issueDocumentByConfigurationIdentifier failed", e)
+            }
+        }
+    }
+
+    private fun signFunctionForJavaPrivateKey(
+        javaSigningAlgorithm: String,
+        privateKey: PrivateKey,
+        secureRandom: SecureRandom?,
+        provider: String?,
+    ): SignFunction =
+        SignFunction { input ->
+            withContext(Dispatchers.IO) {
+                val signature =
+                    provider
+                        ?.let { Signature.getInstance(javaSigningAlgorithm, it) }
+                        ?: Signature.getInstance(javaSigningAlgorithm)
+                signature.run {
+                    secureRandom
+                        ?.let { initSign(privateKey, it) }
+                        ?: initSign(privateKey)
+
+                    update(input)
+
+                    sign()
+                }
+            }
+        }
+
+    private fun <PUB> signerFromPrivateKey(
+        signingAlgorithm: String,
+        privateKey: PrivateKey,
+        publicMaterial: PUB,
+        secureRandom: SecureRandom?,
+        provider: String?,
+    ): Signer<PUB> = object : Signer<PUB> {
+
+        override val javaAlgorithm: String
+            get() = signingAlgorithm
+
+        override suspend fun acquire(): SignOperation<PUB> {
+            val sign = signFunctionForJavaPrivateKey(signingAlgorithm, privateKey, secureRandom, provider)
+            return SignOperation(sign, publicMaterial)
+        }
+
+        override suspend fun release(signOperation: SignOperation<PUB>?) {
+            // Nothing to do for releasing
+        }
+    }
+
+    override fun issueDocumentByConfigurationIdentifierAttested(
+        issuerUrl: String,
+        credentialConfigurationId: String,
+        walletAttestation: SignedJWT,
+        walletWiaPopPublicKey: JWK,
+        walletWiaPopPrivateKey: PrivateKey,
+        txCode: String?,
+        executor: Executor?,
+        onIssueEvent: OpenId4VciManager.OnIssueEvent,
+    ) {
+        issueDocumentByConfigurationIdentifiersAttested(
+            issuerUrl = issuerUrl,
+            credentialConfigurationIds = listOf(credentialConfigurationId),
+            walletAttestation = walletAttestation,
+            walletWiaPopPublicKey = walletWiaPopPublicKey,
+            walletWiaPopPrivateKey = walletWiaPopPrivateKey,
+            txCode = txCode,
+            executor = executor,
+            onIssueEvent = onIssueEvent,
+        )
+    }
+
+    override fun issueDocumentByConfigurationIdentifiersAttested(
+        issuerUrl: String,
+        credentialConfigurationIds: List<String>,
+        walletAttestation: SignedJWT,
+        walletWiaPopPublicKey: JWK,
+        walletWiaPopPrivateKey: PrivateKey,
+        txCode: String?,
+        executor: Executor?,
+        onIssueEvent: OpenId4VciManager.OnIssueEvent,
+    ) {
+        launch(executor, onIssueEvent) { coroutineScope, listener ->
+            try {
+                val walletWiaPopSigner = signerFromPrivateKey(
+                    // TODO(Tobias): Derive this from the key (algorithm "EC", curve "secp256r1")
+                    // somehow. VCI library's SigningOps has a Curve.toJavaSigningAlg() extension
+                    // for nimbus curves, mapping P_256 -> SHA256withECDSA. For now I'm hard
+                    // coding this. walletWiaPopPrivateKey.algorithm is "EC".
+                    signingAlgorithm = "SHA256withECDSA",
+                    privateKey = walletWiaPopPrivateKey,
+                    publicMaterial = walletWiaPopPublicKey,
+                    secureRandom = null,
+                    provider = null,
+                )
+
+                val issuer = issuerCreator.createIssuerWithAttestation(
+                    issuerUrl = issuerUrl,
+                    attestationJWT = walletAttestation,
+                    walletWiaPopSigner = walletWiaPopSigner,
+                    credentialConfigurationIdentifiers = credentialConfigurationIds.map {
+                        CredentialConfigurationIdentifier(it)
+                    }
+                )
+                doIssue(issuer, Offer(issuer.credentialOffer), txCode, listener, userTriggered = true)
+            } catch (e: Throwable) {
+                listener(failure(e))
+                coroutineScope.cancel("issueDocumentByConfigurationIdentifiersAttested failed", e)
             }
         }
     }
@@ -261,6 +381,13 @@ internal class DefaultOpenId4VciManager(
                     DPopConfig.Disabled -> null
                     DPopConfig.Default -> DPopConfig.Default.make(context)
                     is DPopConfig.Custom -> cfg
+                    is DPopConfig.KeyAttested -> DPopConfig.Custom(
+                        secureArea = cfg.secureArea,
+                        createKeySettingsBuilder = {
+                            error("Existing DPoP keys do not require create-key settings")
+                        },
+                        keyUnlockDataProvider = cfg.keyUnlockDataProvider,
+                    )
                 }
 
                 val deferredContext = DeferredContext.fromBytes(
@@ -411,153 +538,214 @@ internal class DefaultOpenId4VciManager(
         onIssueEvent: OpenId4VciManager.OnIssueEvent
     ) {
         launch(executor, onIssueEvent) { coroutineScope, listener ->
-            try {
-                //  Load issuance metadata from storage
-                val issuanceMetadata = loadIssuanceMetadata(documentId)
-                    ?: throw IllegalStateException("No issuance metadata found for document $documentId")
-
-                logger?.d(TAG, "Loaded issuanceMetadata: credentialIssuerId=${issuanceMetadata.credentialIssuerId}")
-
-                //  Create Issuer using IssuerCreator (resolves issuer metadata)
-                //  Pass existing DPoP key alias so the same key is reused
-                //  (access token is bound to original key's thumbprint)
-                val (issuer, issuerRegistration) = issuerCreator.createIssuer(
+            runReissue(documentId, allowAuthorizationFallback, coroutineScope, listener) { issuanceMetadata ->
+                issuerCreator.createIssuer(
                     issuanceMetadata.credentialIssuerId,
                     listOf(CredentialConfigurationIdentifier(issuanceMetadata.credentialConfigurationIdentifier)),
-                    existingDpopKeyAlias = issuanceMetadata.dPoPKeyAlias
+                    existingDpopKeyAlias = issuanceMetadata.dPoPKeyAlias,
                 )
-
-                //  Refresh the access token using the stored refresh token.
-                //  Only fall back to full OAuth authorization on 400 invalid_grant
-                //  (RFC 6749 §5.2: refresh token expired/revoked). Server errors (5xx),
-                //  network failures, and other OAuth error codes are re-thrown — falling
-                //  back to authorization would hit the same broken server or mask
-                //  configuration errors.
-                //
-                //  The tokens are read, refreshed and stored under tokenRefreshLock, and stored
-                //  before anything else can fail: documents issued together share the refresh
-                //  token, and a rotated one must replace the old one in all of them.
-                val refreshResult = tokenRefreshLock.withLock {
-                    // Read the tokens again, now under the lock: another re-issuance of a document
-                    // of the same authorization may have rotated them since issuanceMetadata was read.
-                    val metadataWithLatestTokens = loadIssuanceMetadata(documentId)
-                        ?: throw IllegalStateException("No issuance metadata found for document $documentId")
-                    runCatching {
-                        with(issuer) {
-                            ReissuanceIssuer().reconstructAuthorizedRequest(metadataWithLatestTokens).refresh().getOrThrow()
-                        }
-                    }.onSuccess { refreshedRequest ->
-                        metadataWithLatestTokens.refreshToken?.let { oldRefreshToken ->
-                            runCatching {
-                                issuanceMetadataStorage.storeRefreshedTokens(oldRefreshToken, refreshedRequest) { failedId, error ->
-                                    logger?.e(TAG, "Failed to store refreshed tokens for document $failedId", error)
-                                }
-                            }
-                                .onSuccess { logger?.d(TAG, "Stored refreshed tokens for documents $it") }
-                                .onFailure { logger?.e(TAG, "Failed to store refreshed tokens", it) }
-                        }
-                    }
-                }
-                val updatedAuthorizedRequest = refreshResult.getOrElse { e ->
-                    val isInvalidGrant = e is CredentialIssuanceError.AccessTokenRequestFailed
-                            && e.error == "invalid_grant"
-                    if (!isInvalidGrant) throw e
-                    if (!allowAuthorizationFallback) {
-                        throw ReissuanceAuthorizationException(
-                            "Re-issuance of document $documentId requires user authorization (refresh token expired)",
-                            cause = e
-                        )
-                    }
-                    logger?.d(TAG, "Refresh token expired for $documentId, falling back to full authorization")
-                    issuerAuthorization.authorize(issuer, null)
-                }
-
-                val offer = Offer(issuer.credentialOffer, issuerRegistration)
-
-                //  Resolve issuance request payloads based on credential identifiers
-                //  from the token response (one IdentifierBased payload per credential
-                //  identifier, or one ConfigurationBased payload when none are present).
-                val issuancePayloads = resolveIssuanceRequestPayloads(offer, updatedAuthorizedRequest.credentialIdentifiers)
-
-                //  Create a new UnsignedDocument (fresh keys) via DocumentCreator
-                //    This fires IssueEvent.DocumentRequiresCreateSettings.MandatoryReusePolicy
-                //    or IssueEvent.DocumentRequiresCreateSettings.OptionalReusePolicy so the app
-                //    can provide the required settings (secure area, key settings, etc.)
-                val documentCreator = DocumentCreator(
-                    documentManager = documentManager,
-                    listener = listener,
-                    supportedPolicies = config.supportedCredentialReusePolicies,
-                    logger = logger
-                )
-                val requestMap = documentCreator.createDocuments(issuancePayloads)
-
-                listener(IssueEvent.Started(requestMap.size))
-
-                //  Submit the issuance request using stored AuthorizedRequest
-                //  (skips the authorization flow - uses refresh token instead)
-                val submit = SubmitRequest(walletProvider, issuer, updatedAuthorizedRequest, config.issuanceProofProfile)
-                var response = submit.request(requestMap)
-                var authorizedRequest = submit.authorizedRequest
-
-                //  Check for authentication failure (401 / InvalidToken)
-                //    This happens when both stored access token AND refresh token are invalid.
-                //    Fall back to full OAuth authorization flow and retry with fresh tokens.
-                if (isAuthenticationFailure(response)) {
-                    if (!allowAuthorizationFallback) {
-                        throw ReissuanceAuthorizationException(
-                            "Re-issuance of document $documentId requires user authorization (tokens expired)"
-                        )
-                    }
-                    logger?.d(TAG, "Re-issuance token expired for $documentId, falling back to full authorization")
-                    authorizedRequest = issuerAuthorization.authorize(issuer, null)
-                    val retrySubmit = SubmitRequest(walletProvider, issuer, authorizedRequest, config.issuanceProofProfile)
-                    response = retrySubmit.request(requestMap).also {
-                        authorizedRequest = retrySubmit.authorizedRequest
-                    }
-                }
-
-                //  Process the response: store new document, then delete old one
-                val issuedDocumentIds = mutableListOf<DocumentId>()
-                val deferredDocumentIds = mutableListOf<DocumentId>()
-                ProcessResponse(
-                    documentManager = documentManager,
-                    deferredContextFactory = DeferredContextFactory(issuer, authorizedRequest, issuerCreator.dpopKeyAlias),
-                    clientAttestationPopKeyId = issuerCreator.clientAttestationPopKeyId,
-                    listener = listener,
-                    issuedDocumentIds = issuedDocumentIds,
-                    deferredDocumentIds = deferredDocumentIds,
-                    logger = logger,
-                    authorizedRequest = authorizedRequest,
-                    issuer = issuer,
-                    documentToConfigurationMap = requestMap,
-                    dpopKeyAlias = issuerCreator.dpopKeyAlias,
-                    issuanceMetadataStorage = issuanceMetadataStorage,
-                    clientAuthentication = issuerCreator.clientAuthentication,
-                    replacesDocumentId = documentId,
-                    issuerTrustConfig = issuerTrustConfig,
-                    interactingParty = offer.issuerRegistration.toStoredIssuerRegistration(),
-                    // A re-issuance the User asked for allows falling back to a full authorization;
-                    // a background one does not.
-                    isUserTriggered = allowAuthorizationFallback,
-                ).process(response)
-
-                //  If new document(s) issued successfully, delete the old document.
-                //  If the outcome was deferred, the old document stays alive — the
-                //  replacesDocumentId stored in the deferred context will trigger
-                //  deletion when issueDeferredDocument() eventually succeeds.
-                if (issuedDocumentIds.isNotEmpty()) {
-                    documentManager.deleteDocumentById(documentId)
-                    logger?.d(TAG, "Deleted old document $documentId after re-issuance")
-                }
-
-                listener(IssueEvent.Finished(issuedDocumentIds + deferredDocumentIds))
-
-            } catch (e: Throwable) {
-                if (e !is CancellationException) {
-                    listener(failure(e))
-                }
-                coroutineScope.cancel("reissueDocument failed", e)
             }
+        }
+    }
+
+    override fun reissueDocumentAttested(
+        documentId: DocumentId,
+        walletAttestation: SignedJWT,
+        walletWiaPopPublicKey: JWK,
+        walletWiaPopPrivateKey: PrivateKey,
+        allowAuthorizationFallback: Boolean,
+        executor: Executor?,
+        onIssueEvent: OpenId4VciManager.OnIssueEvent
+    ) {
+        launch(executor, onIssueEvent) { coroutineScope, listener ->
+            runReissue(documentId, allowAuthorizationFallback, coroutineScope, listener) { issuanceMetadata ->
+                //  Authenticate the client to the token endpoint with the wallet instance
+                //  attestation (OAuth-Client-Attestation), the same way attested issuance does.
+                //  Issuers whose config uses ClientAuthenticationType.None (e.g. the PID/RWSCA issuer
+                //  — credential proofs stay key-attested without WIA, see WD-2143/#358) still require
+                //  client attestation on /token, so the WIA is supplied out-of-band here; otherwise
+                //  the refresh_token request is rejected with invalid_client "Client Attestation not
+                //  found".
+                val walletWiaPopSigner = signerFromPrivateKey(
+                    signingAlgorithm = "SHA256withECDSA",
+                    privateKey = walletWiaPopPrivateKey,
+                    publicMaterial = walletWiaPopPublicKey,
+                    secureRandom = null,
+                    provider = null,
+                )
+                //  createIssuerWithAttestation does not resolve an issuer registration
+                //  certificate, so the attested path has no registration outcome to present.
+                IssuerCreation(
+                    issuer = issuerCreator.createIssuerWithAttestation(
+                        issuerUrl = issuanceMetadata.credentialIssuerId,
+                        attestationJWT = walletAttestation,
+                        walletWiaPopSigner = walletWiaPopSigner,
+                        credentialConfigurationIdentifiers = listOf(
+                            CredentialConfigurationIdentifier(issuanceMetadata.credentialConfigurationIdentifier)
+                        ),
+                        existingDpopKeyAlias = issuanceMetadata.dPoPKeyAlias,
+                    ),
+                    issuerRegistration = null,
+                )
+            }
+        }
+    }
+
+    /**
+     * Shared re-issuance flow for [reissueDocument] and [reissueDocumentAttested]. [createIssuer]
+     * builds the issuer once the stored [IssuanceMetadata] is loaded, letting the caller choose
+     * config-based or attestation-based client authentication.
+     *
+     * Reuses the existing DPoP key (the access token is bound to the original key's thumbprint) and
+     * only falls back to full OAuth authorization on a 400 `invalid_grant` when
+     * [allowAuthorizationFallback] is set.
+     */
+    private suspend fun runReissue(
+        documentId: DocumentId,
+        allowAuthorizationFallback: Boolean,
+        coroutineScope: CoroutineScope,
+        listener: OpenId4VciManager.OnResult<IssueEvent>,
+        createIssuer: suspend (IssuanceMetadata) -> IssuerCreation,
+    ) {
+        try {
+            //  Load issuance metadata from storage
+            val issuanceMetadata = loadIssuanceMetadata(documentId)
+                ?: throw IllegalStateException("No issuance metadata found for document $documentId")
+
+            logger?.d(TAG, "Loaded issuanceMetadata: credentialIssuerId=${issuanceMetadata.credentialIssuerId}")
+
+            //  Create Issuer using IssuerCreator (resolves issuer metadata)
+            val (issuer, issuerRegistration) = createIssuer(issuanceMetadata)
+
+            //  Refresh the access token using the stored refresh token.
+            //  Only fall back to full OAuth authorization on 400 invalid_grant
+            //  (RFC 6749 §5.2: refresh token expired/revoked). Server errors (5xx),
+            //  network failures, and other OAuth error codes are re-thrown — falling
+            //  back to authorization would hit the same broken server or mask
+            //  configuration errors.
+            //
+            //  The tokens are read, refreshed and stored under tokenRefreshLock, and stored
+            //  before anything else can fail: documents issued together share the refresh
+            //  token, and a rotated one must replace the old one in all of them.
+            val refreshResult = tokenRefreshLock.withLock {
+                // Read the tokens again, now under the lock: another re-issuance of a document
+                // of the same authorization may have rotated them since issuanceMetadata was read.
+                val metadataWithLatestTokens = loadIssuanceMetadata(documentId)
+                    ?: throw IllegalStateException("No issuance metadata found for document $documentId")
+                runCatching {
+                    with(issuer) {
+                        ReissuanceIssuer().reconstructAuthorizedRequest(metadataWithLatestTokens).refresh().getOrThrow()
+                    }
+                }.onSuccess { refreshedRequest ->
+                    metadataWithLatestTokens.refreshToken?.let { oldRefreshToken ->
+                        runCatching {
+                            issuanceMetadataStorage.storeRefreshedTokens(oldRefreshToken, refreshedRequest) { failedId, error ->
+                                logger?.e(TAG, "Failed to store refreshed tokens for document $failedId", error)
+                            }
+                        }
+                            .onSuccess { logger?.d(TAG, "Stored refreshed tokens for documents $it") }
+                            .onFailure { logger?.e(TAG, "Failed to store refreshed tokens", it) }
+                    }
+                }
+            }
+            val updatedAuthorizedRequest = refreshResult.getOrElse { e ->
+                val isInvalidGrant = e is CredentialIssuanceError.AccessTokenRequestFailed
+                        && e.error == "invalid_grant"
+                if (!isInvalidGrant) throw e
+                if (!allowAuthorizationFallback) {
+                    throw ReissuanceAuthorizationException(
+                        "Re-issuance of document $documentId requires user authorization (refresh token expired)",
+                        cause = e
+                    )
+                }
+                logger?.d(TAG, "Refresh token expired for $documentId, falling back to full authorization")
+                issuerAuthorization.authorize(issuer, null)
+            }
+
+            val offer = Offer(issuer.credentialOffer, issuerRegistration)
+
+            //  Resolve issuance request payloads based on credential identifiers
+            //  from the token response (one IdentifierBased payload per credential
+            //  identifier, or one ConfigurationBased payload when none are present).
+            val issuancePayloads = resolveIssuanceRequestPayloads(offer, updatedAuthorizedRequest.credentialIdentifiers)
+
+            //  Create a new UnsignedDocument (fresh keys) via DocumentCreator
+            //    This fires IssueEvent.DocumentRequiresCreateSettings.MandatoryReusePolicy
+            //    or IssueEvent.DocumentRequiresCreateSettings.OptionalReusePolicy so the app
+            //    can provide the required settings (secure area, key settings, etc.)
+            val documentCreator = DocumentCreator(
+                documentManager = documentManager,
+                listener = listener,
+                supportedPolicies = config.supportedCredentialReusePolicies,
+                logger = logger
+            )
+            val requestMap = documentCreator.createDocuments(issuancePayloads)
+
+            listener(IssueEvent.Started(requestMap.size))
+
+            //  Submit the issuance request using stored AuthorizedRequest
+            //  (skips the authorization flow - uses refresh token instead)
+            val submit = SubmitRequest(walletProvider, issuer, updatedAuthorizedRequest, config.issuanceProofProfile)
+            var response = submit.request(requestMap)
+            var authorizedRequest = submit.authorizedRequest
+
+            //  Check for authentication failure (401 / InvalidToken)
+            //    This happens when both stored access token AND refresh token are invalid.
+            //    Fall back to full OAuth authorization flow and retry with fresh tokens.
+            if (isAuthenticationFailure(response)) {
+                if (!allowAuthorizationFallback) {
+                    throw ReissuanceAuthorizationException(
+                        "Re-issuance of document $documentId requires user authorization (tokens expired)"
+                    )
+                }
+                logger?.d(TAG, "Re-issuance token expired for $documentId, falling back to full authorization")
+                authorizedRequest = issuerAuthorization.authorize(issuer, null)
+                val retrySubmit = SubmitRequest(walletProvider, issuer, authorizedRequest, config.issuanceProofProfile)
+                response = retrySubmit.request(requestMap).also {
+                    authorizedRequest = retrySubmit.authorizedRequest
+                }
+            }
+
+            //  Process the response: store new document, then delete old one
+            val issuedDocumentIds = mutableListOf<DocumentId>()
+            val deferredDocumentIds = mutableListOf<DocumentId>()
+            ProcessResponse(
+                documentManager = documentManager,
+                deferredContextFactory = DeferredContextFactory(issuer, authorizedRequest, issuerCreator.dpopKeyAlias),
+                clientAttestationPopKeyId = issuerCreator.clientAttestationPopKeyId,
+                listener = listener,
+                issuedDocumentIds = issuedDocumentIds,
+                deferredDocumentIds = deferredDocumentIds,
+                logger = logger,
+                authorizedRequest = authorizedRequest,
+                issuer = issuer,
+                documentToConfigurationMap = requestMap,
+                dpopKeyAlias = issuerCreator.dpopKeyAlias,
+                issuanceMetadataStorage = issuanceMetadataStorage,
+                clientAuthentication = issuerCreator.clientAuthentication,
+                replacesDocumentId = documentId,
+                issuerTrustConfig = issuerTrustConfig,
+                interactingParty = offer.issuerRegistration.toStoredIssuerRegistration(),
+                // A re-issuance the User asked for allows falling back to a full authorization;
+                // a background one does not.
+                isUserTriggered = allowAuthorizationFallback,
+            ).process(response)
+
+            //  If new document(s) issued successfully, delete the old document.
+            //  If the outcome was deferred, the old document stays alive — the
+            //  replacesDocumentId stored in the deferred context will trigger
+            //  deletion when issueDeferredDocument() eventually succeeds.
+            if (issuedDocumentIds.isNotEmpty()) {
+                documentManager.deleteDocumentById(documentId)
+                logger?.d(TAG, "Deleted old document $documentId after re-issuance")
+            }
+
+            listener(IssueEvent.Finished(issuedDocumentIds + deferredDocumentIds))
+        } catch (e: Throwable) {
+            if (e !is CancellationException) {
+                listener(failure(e))
+            }
+            coroutineScope.cancel("reissueDocument failed", e)
         }
     }
 
@@ -613,6 +801,7 @@ internal class DefaultOpenId4VciManager(
         userTriggered: Boolean,
     ) {
         var authorizedRequest = issuerAuthorization.authorize(issuer, txCode)
+        ensureDpopTokenBinding(authorizedRequest)
         val issuancePayloads = resolveIssuanceRequestPayloads(offer, authorizedRequest.credentialIdentifiers)
         listener(IssueEvent.Started(issuancePayloads.size))
         val issuedDocumentIds = mutableListOf<DocumentId>()
@@ -648,6 +837,29 @@ internal class DefaultOpenId4VciManager(
             isUserTriggered = userTriggered,
         ).process(response)
         listener(IssueEvent.Finished(issuedDocumentIds + deferredDocumentIds))
+    }
+
+    private suspend fun ensureDpopTokenBinding(authorizedRequest: AuthorizedRequest) {
+        val accessToken = authorizedRequest.accessToken
+        if (accessToken !is AccessToken.DPoP) return
+
+        val tokenCnfJkt = runCatching {
+            val claims = SignedJWT.parse(accessToken.accessToken).jwtClaimsSet
+            val cnf = claims.getJSONObjectClaim("cnf")
+            cnf?.get("jkt") as? String
+        }.getOrNull()
+
+        val signerJkt = issuerCreator.currentDpopJkt()
+        logger?.d(
+            TAG,
+            "DPoP binding check: token cnf.jkt=$tokenCnfJkt, signer jkt=$signerJkt, alias=${issuerCreator.dpopKeyAlias}"
+        )
+
+        if (tokenCnfJkt != null && signerJkt != null && tokenCnfJkt != signerJkt) {
+            throw IllegalStateException(
+                "DPoP key mismatch: token cnf.jkt does not match current signer key thumbprint"
+            )
+        }
     }
 
     /**

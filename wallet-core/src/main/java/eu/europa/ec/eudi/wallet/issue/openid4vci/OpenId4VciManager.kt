@@ -20,13 +20,17 @@ import android.content.Context
 import android.net.Uri
 import androidx.annotation.IntDef
 import com.nimbusds.jose.jwk.Curve
+import com.nimbusds.jose.jwk.JWK
+import com.nimbusds.jwt.SignedJWT
 import eu.europa.ec.eudi.openid4vci.CredentialConfigurationIdentifier
 import eu.europa.ec.eudi.openid4vci.CredentialIssuerMetadata
 import eu.europa.ec.eudi.openid4vci.CredentialResponseEncryptionPolicy
 import eu.europa.ec.eudi.openid4vci.CredentialReusePolicies
 import eu.europa.ec.eudi.openid4vci.EcConfig
 import eu.europa.ec.eudi.openid4vci.EncryptionSupportConfig
+import eu.europa.ec.eudi.openid4vci.IssuerMetadataPolicy
 import eu.europa.ec.eudi.openid4vci.RsaConfig
+import eu.europa.ec.eudi.openid4vci.Signer
 import eu.europa.ec.eudi.wallet.document.DeferredDocument
 import eu.europa.ec.eudi.wallet.document.DocumentId
 import eu.europa.ec.eudi.wallet.document.DocumentManager
@@ -45,6 +49,7 @@ import org.multipaz.crypto.Algorithm
 import eu.europa.ec.eudi.wallet.registration.issuer.IssuerRegistrationResolver
 import eu.europa.ec.eudi.wallet.trust.IssuerTrustConfig
 import io.ktor.client.HttpClient
+import java.security.PrivateKey
 import java.util.concurrent.Executor
 
 /**
@@ -128,6 +133,28 @@ interface OpenId4VciManager {
     fun issueDocumentByConfigurationIdentifiers(
         issuerUrl: String,
         credentialConfigurationIds: List<String>,
+        txCode: String? = null,
+        executor: Executor? = null,
+        onIssueEvent: OnIssueEvent,
+    )
+
+    fun issueDocumentByConfigurationIdentifierAttested(
+        issuerUrl: String,
+        credentialConfigurationId: String,
+        walletAttestation: SignedJWT,
+        walletWiaPopPublicKey: JWK,
+        walletWiaPopPrivateKey: PrivateKey,
+        txCode: String? = null,
+        executor: Executor? = null,
+        onIssueEvent: OnIssueEvent,
+    )
+
+    fun issueDocumentByConfigurationIdentifiersAttested(
+        issuerUrl: String,
+        credentialConfigurationIds: List<String>,
+        walletAttestation: SignedJWT,
+        walletWiaPopPublicKey: JWK,
+        walletWiaPopPrivateKey: PrivateKey,
         txCode: String? = null,
         executor: Executor? = null,
         onIssueEvent: OnIssueEvent,
@@ -240,6 +267,33 @@ interface OpenId4VciManager {
      */
     fun reissueDocument(
         documentId: DocumentId,
+        allowAuthorizationFallback: Boolean = true,
+        executor: Executor? = null,
+        onIssueEvent: OnIssueEvent,
+    )
+
+    /**
+     * Re-issues a document like [reissueDocument], additionally authenticating the client to the
+     * token endpoint with a wallet instance attestation (OAuth-Client-Attestation).
+     *
+     * Use this variant for issuers whose configured client authentication is
+     * [ClientAuthenticationType.None] but whose `/token` endpoint still requires client attestation
+     * (e.g. the PID/RWSCA issuer, where credential proofs stay key-attested without a WIA — see
+     * WD-2143/#358). The three WIA parameters must be supplied together.
+     *
+     * @param documentId the ID of the document to re-issue
+     * @param walletAttestation the wallet instance attestation JWT (WIA)
+     * @param walletWiaPopPublicKey public key for the WIA proof-of-possession
+     * @param walletWiaPopPrivateKey private key for the WIA proof-of-possession
+     * @param allowAuthorizationFallback see [reissueDocument]
+     * @param executor see [reissueDocument]
+     * @param onIssueEvent the callback to be called during the re-issuance process
+     */
+    fun reissueDocumentAttested(
+        documentId: DocumentId,
+        walletAttestation: SignedJWT,
+        walletWiaPopPublicKey: JWK,
+        walletWiaPopPrivateKey: PrivateKey,
         allowAuthorizationFallback: Boolean = true,
         executor: Executor? = null,
         onIssueEvent: OnIssueEvent,
@@ -654,6 +708,11 @@ interface OpenId4VciManager {
      *
      *           @see EncryptionSupportConfig
      *           @see CredentialResponseEncryptionPolicy
+     * @property issuerMetadataPolicy policy for the credential issuer's signed metadata. When null,
+     *           the policy derived from `configureIssuerTrust` applies (signed metadata is ignored
+     *           when issuer trust is not configured).
+     *
+     *           @see Builder.withIssuerMetadataPolicy
      */
     data class Config @JvmOverloads constructor(
         val clientAuthenticationType: ClientAuthenticationType,
@@ -669,6 +728,7 @@ interface OpenId4VciManager {
         ),
         val supportedCredentialReusePolicies: CredentialReusePolicies? = null,
         val issuanceProofProfile: IssuanceProofProfile = IssuanceProofProfile.Etsi,
+        val issuerMetadataPolicy: IssuerMetadataPolicy? = null,
     ) {
         /**
          * PAR usage for the OpenId4Vci issuer
@@ -790,6 +850,8 @@ interface OpenId4VciManager {
             var proofTypes: SupportedProofTypes? = null
 
             var issuanceProofProfile: IssuanceProofProfile? = null
+
+            var issuerMetadataPolicy: IssuerMetadataPolicy? = null
 
             /**
              * Set the client authentication type
@@ -997,6 +1059,23 @@ interface OpenId4VciManager {
             }
 
             /**
+             * Sets the policy for the credential issuer's signed metadata
+             * (`openidvci-issuer-metadata+jwt`), for this issuer only.
+             *
+             * Takes precedence over the policy derived from `configureIssuerTrust`, and applies
+             * to offer resolution, metadata lookup and wallet-initiated issuance alike. Use
+             * [eu.europa.ec.eudi.wallet.trust.X509CertificateChainTrust] to validate the metadata
+             * signing chain against bundled trust anchors.
+             *
+             * @param policy the [IssuerMetadataPolicy] to apply
+             * @return This builder instance for method chaining
+             * @see IssuerMetadataPolicy
+             */
+            fun withIssuerMetadataPolicy(policy: IssuerMetadataPolicy) = apply {
+                this.issuerMetadataPolicy = policy
+            }
+
+            /**
              * Build the [Config]
              * @return the [Config]
              */
@@ -1021,6 +1100,7 @@ interface OpenId4VciManager {
                     responseEncryptionConfig = responseEncryptionConfig,
                     supportedCredentialReusePolicies = supportedCredentialReusePolicies,
                     issuanceProofProfile = resolvedProfile,
+                    issuerMetadataPolicy = issuerMetadataPolicy,
                 )
             }
         }
