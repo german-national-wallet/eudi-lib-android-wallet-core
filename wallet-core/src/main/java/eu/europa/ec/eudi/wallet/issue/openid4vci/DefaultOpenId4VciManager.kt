@@ -50,6 +50,7 @@ import eu.europa.ec.eudi.wallet.internal.wrappedWithLogging
 import eu.europa.ec.eudi.wallet.issue.openid4vci.IssueEvent.Companion.failure
 import eu.europa.ec.eudi.wallet.issue.openid4vci.OpenId4VciManager.Companion.TAG
 import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.DPopConfig
+import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.AuthorizationSnapshot
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.IssuanceMetadata
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.ReissuanceAuthorizationException
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.ReissuanceIssuer
@@ -423,6 +424,7 @@ internal class DefaultOpenId4VciManager(
                                     credentialEndpoint = deferredContext.credentialEndpoint,
                                     replacesDocumentId = deferredContext.replacesDocumentId,
                                     interactingParty = deferredContext.interactingParty,
+                                    authorizationSnapshot = deferredContext.authorizationSnapshot,
                                 )
                             } ?: deferredContext,
                             logger = logger,
@@ -515,6 +517,9 @@ internal class DefaultOpenId4VciManager(
                 Result.failure(error)
             },
         )
+
+    override suspend fun getAuthorizationInfo(documentId: DocumentId): Result<AuthorizationInfo?> =
+        runCatching { loadIssuanceMetadata(documentId)?.toAuthorizationInfo() }
 
     override suspend fun resolveIssuerRegistration(documentId: DocumentId): Result<RegistrationCertificateResult> {
         val issuanceMetadata = loadIssuanceMetadata(documentId)
@@ -648,6 +653,12 @@ internal class DefaultOpenId4VciManager(
                     }
                 }
             }
+            // A refresh keeps the authorization of the document being replaced, so its snapshot stays
+            // as stored. Only a full authorization, below, starts a new one.
+            var authorizationSnapshot = AuthorizationSnapshot(
+                issuedAt = issuanceMetadata.authorizationIssuedAt,
+                claims = issuanceMetadata.authorizationClaims,
+            )
             val updatedAuthorizedRequest = refreshResult.getOrElse { e ->
                 val isInvalidGrant = e is CredentialIssuanceError.AccessTokenRequestFailed
                         && e.error == "invalid_grant"
@@ -659,7 +670,9 @@ internal class DefaultOpenId4VciManager(
                     )
                 }
                 logger?.d(TAG, "Refresh token expired for $documentId, falling back to full authorization")
-                issuerAuthorization.authorize(issuer, null)
+                issuerAuthorization.authorize(issuer, null).also {
+                    authorizationSnapshot = AuthorizationSnapshot.of(it, config.tokenResponseClaimsToKeep)
+                }
             }
 
             val offer = Offer(issuer.credentialOffer, issuerRegistration)
@@ -700,6 +713,7 @@ internal class DefaultOpenId4VciManager(
                 }
                 logger?.d(TAG, "Re-issuance token expired for $documentId, falling back to full authorization")
                 authorizedRequest = issuerAuthorization.authorize(issuer, null)
+                authorizationSnapshot = AuthorizationSnapshot.of(authorizedRequest, config.tokenResponseClaimsToKeep)
                 val retrySubmit = SubmitRequest(walletProvider, issuer, authorizedRequest, config.issuanceProofProfile)
                 response = retrySubmit.request(requestMap).also {
                     authorizedRequest = retrySubmit.authorizedRequest
@@ -729,6 +743,7 @@ internal class DefaultOpenId4VciManager(
                 // A re-issuance the User asked for allows falling back to a full authorization;
                 // a background one does not.
                 isUserTriggered = allowAuthorizationFallback,
+                authorizationSnapshot = authorizationSnapshot,
             ).process(response)
 
             //  If new document(s) issued successfully, delete the old document.
@@ -801,6 +816,8 @@ internal class DefaultOpenId4VciManager(
         userTriggered: Boolean,
     ) {
         var authorizedRequest = issuerAuthorization.authorize(issuer, txCode)
+        // Read before submitting: submitting may refresh the tokens, which replaces the timestamp
+        val authorizationSnapshot = AuthorizationSnapshot.of(authorizedRequest, config.tokenResponseClaimsToKeep)
         ensureDpopTokenBinding(authorizedRequest)
         val issuancePayloads = resolveIssuanceRequestPayloads(offer, authorizedRequest.credentialIdentifiers)
         listener(IssueEvent.Started(issuancePayloads.size))
@@ -835,6 +852,7 @@ internal class DefaultOpenId4VciManager(
             clientAuthentication = issuerCreator.clientAuthentication,
             interactingParty = offer.issuerRegistration.toStoredIssuerRegistration(),
             isUserTriggered = userTriggered,
+            authorizationSnapshot = authorizationSnapshot,
         ).process(response)
         listener(IssueEvent.Finished(issuedDocumentIds + deferredDocumentIds))
     }

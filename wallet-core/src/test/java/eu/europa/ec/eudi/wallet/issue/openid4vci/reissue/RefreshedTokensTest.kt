@@ -24,6 +24,8 @@ import io.mockk.coEvery
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import kotlinx.io.bytestring.ByteString
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import org.multipaz.storage.NoRecordStorageException
 import org.multipaz.storage.Storage
 import org.multipaz.storage.StorageTable
@@ -34,6 +36,8 @@ import kotlin.test.assertEquals
 import kotlin.test.assertTrue
 
 class RefreshedTokensTest {
+
+    private val claims = JsonObject(mapOf("authorization_expires_in" to JsonPrimitive(63071987L)))
 
     @Test
     fun `refreshed tokens replace the old ones in every document holding the old refresh token`() = runTest {
@@ -132,6 +136,26 @@ class RefreshedTokensTest {
     }
 
     @Test
+    fun `the authorization lifetime is kept when the tokens are refreshed`() = runTest {
+        val storage = EphemeralStorage()
+        storage.put(
+            "pid",
+            metadata(refreshToken = "rt-0", authorizationIssuedAt = 1700000000L, authorizationClaims = claims),
+        )
+
+        storage.storeRefreshedTokens(
+            "rt-0",
+            refreshed(accessToken = "at-1", refreshToken = "rt-1")
+                .copy(additionalTokenResponseClaims = """{"authorization_expires_in":5}"""),
+        )
+
+        val stored = storage.load("pid")
+        assertEquals(1700000000L, stored.authorizationIssuedAt)
+        assertEquals(claims, stored.authorizationClaims)
+        assertEquals(1800000000L, stored.tokenTimestamp)
+    }
+
+    @Test
     fun `nothing is updated when no document holds the refresh token`() = runTest {
         val storage = EphemeralStorage()
         storage.put("pid", metadata(refreshToken = "other-rt"))
@@ -151,7 +175,11 @@ class RefreshedTokensTest {
             getTable(IssuanceMetadata.STORAGE_TABLE_SPEC).get(documentId)!!.toByteArray()
         )
 
-    private fun metadata(refreshToken: String?) = IssuanceMetadata(
+    private fun metadata(
+        refreshToken: String?,
+        authorizationIssuedAt: Long? = null,
+        authorizationClaims: JsonObject? = null,
+    ) = IssuanceMetadata(
         credentialIssuerId = "https://issuer.example.com",
         credentialConfigurationIdentifier = "eu.europa.ec.eudi.pid_mso_mdoc",
         credentialEndpoint = "https://issuer.example.com/credential",
@@ -165,6 +193,8 @@ class RefreshedTokensTest {
         refreshToken = refreshToken,
         tokenTimestamp = 1700000000L,
         grantType = "authorization_code",
+        authorizationIssuedAt = authorizationIssuedAt,
+        authorizationClaims = authorizationClaims,
     )
 
     private fun refreshed(accessToken: String, refreshToken: String?, bearer: Boolean = false) = AuthorizedRequest(

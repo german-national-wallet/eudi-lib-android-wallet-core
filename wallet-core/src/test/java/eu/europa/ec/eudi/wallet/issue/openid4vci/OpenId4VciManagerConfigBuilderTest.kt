@@ -131,4 +131,25 @@ class OpenId4VciManagerConfigBuilderTest {
 
         assertEquals(policy, config.issuerMetadataPolicy)
     }
+
+    @Test
+    fun `ConfigBuilder keeps no token response claims by default`() {
+        val config = OpenId4VciManager.Config.Builder()
+            .withClientAuthenticationType(OpenId4VciManager.ClientAuthenticationType.None("test-client-id"))
+            .withAuthFlowRedirectionURI("app://redirect")
+            .build()
+
+        assertEquals(emptySet<String>(), config.tokenResponseClaimsToKeep)
+    }
+
+    @Test
+    fun `ConfigBuilder sets the token response claims to keep`() {
+        val config = OpenId4VciManager.Config.Builder()
+            .withClientAuthenticationType(OpenId4VciManager.ClientAuthenticationType.None("test-client-id"))
+            .withAuthFlowRedirectionURI("app://redirect")
+            .withTokenResponseClaimsToKeep("authorization_expires_in", "other")
+            .build()
+
+        assertEquals(setOf("authorization_expires_in", "other"), config.tokenResponseClaimsToKeep)
+    }
 }

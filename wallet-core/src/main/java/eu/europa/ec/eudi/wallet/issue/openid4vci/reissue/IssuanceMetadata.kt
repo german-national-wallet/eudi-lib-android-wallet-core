@@ -20,6 +20,7 @@ import android.annotation.SuppressLint
 import eu.europa.ec.eudi.wallet.registration.QualifiedIdentifier
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import org.multipaz.storage.StorageTableSpec
 
 /**
@@ -55,6 +56,13 @@ import org.multipaz.storage.StorageTableSpec
  * @property refreshToken Optional refresh token to obtain new access tokens
  * @property tokenTimestamp Epoch seconds when the token was issued
  * @property grantType "authorization_code" or "pre-authorized_code"
+ *
+ * @property authorizationIssuedAt Epoch seconds when the authorization behind the refresh token was
+ * first obtained. Unlike [tokenTimestamp], it is not updated when the tokens are refreshed. Null for
+ * metadata stored before this property existed.
+ * @property authorizationClaims The token response claims asked to be kept (see
+ * `OpenId4VciManager.Config.tokenResponseClaimsToKeep`) of the response that obtained that authorization, or
+ * null if there were none. Like [authorizationIssuedAt], they are not updated when the tokens are refreshed.
  */
 @SuppressLint("UnsafeOptInUsageError")
 @Serializable
@@ -92,6 +100,10 @@ data class IssuanceMetadata(
     // when the credential is deleted and its registration is no longer around (TS10 §3.6).
     val issuerIdentifier: QualifiedIdentifier? = null,
     val issuerName: String? = null,
+
+    // The authorization behind the refresh token; kept as is when the tokens are refreshed
+    val authorizationIssuedAt: Long? = null,
+    val authorizationClaims: JsonObject? = null,
 ) {
     companion object {
         /**

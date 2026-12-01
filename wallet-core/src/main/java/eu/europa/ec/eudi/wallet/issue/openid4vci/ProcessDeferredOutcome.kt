@@ -159,7 +159,9 @@ internal class ProcessDeferredOutcome(
                     ?.structuredIdentifier(),
                 issuerName = deferredContext.interactingParty
                     ?.toRegistrationCertificate()
-                    ?.interactingPartyName()
+                    ?.interactingPartyName(),
+                authorizationIssuedAt = deferredContext.authorizationSnapshot?.issuedAt,
+                authorizationClaims = deferredContext.authorizationSnapshot?.claims
             )
 
             val table = storage.getTable(IssuanceMetadata.STORAGE_TABLE_SPEC)

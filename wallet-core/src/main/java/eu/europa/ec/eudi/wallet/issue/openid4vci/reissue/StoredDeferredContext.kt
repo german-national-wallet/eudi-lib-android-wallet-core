@@ -1,6 +1,7 @@
 package eu.europa.ec.eudi.wallet.issue.openid4vci.reissue
 
 import kotlinx.serialization.Serializable
+import kotlinx.serialization.json.JsonObject
 
 @Serializable
 internal data class StoredDeferredContext(
@@ -40,6 +41,10 @@ internal data class StoredDeferredContext(
     // Kept at deferral so the transaction log still has them when the credential resolves (TS10 §3.5).
     val interactingParty: StoredIssuerRegistration? = null,
     val isUserTriggered: Boolean? = null,
+
+    // The authorization behind the refresh token, see IssuanceMetadata
+    val authorizationIssuedAt: Long? = null,
+    val authorizationClaims: JsonObject? = null,
 )
 
 /**
