@@ -5,7 +5,9 @@ import io.mockk.coEvery
 import io.mockk.mockk
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertSame
 import org.junit.Test
 import org.junit.runner.RunWith
 import org.multipaz.crypto.Algorithm
@@ -14,6 +16,8 @@ import org.multipaz.securearea.SecureArea
 import org.multipaz.securearea.software.SoftwareSecureArea
 import org.multipaz.storage.ephemeral.EphemeralStorage
 import org.robolectric.RobolectricTestRunner
+import org.robolectric.RuntimeEnvironment
+import java.io.File
 
 @RunWith(RobolectricTestRunner::class)
 class DPopConfigTest {
@@ -56,5 +60,21 @@ class DPopConfigTest {
         // Test the unlock key function
         val result = config.keyUnlockDataProvider("test-key", secureArea)
         assertEquals(null, result)
+    }
+
+    @Test
+    fun `KeyAttested uses its provisional config and does not create the plaintext default database`() = runTest {
+        val context = RuntimeEnvironment.getApplication()
+        val provisional = Custom(mockk(), { mockk<CreateKeySettings>() })
+        val keyAttested = DPopConfig.KeyAttested(
+            secureArea = mockk(),
+            attestedCreateKeySettingsBuilder = { _, _ -> mockk<CreateKeySettings>() },
+            provisionalConfig = provisional,
+        )
+
+        assertSame(provisional, keyAttested.resolveProvisionalConfig(context))
+
+        // DPopConfig.Default.make would create this plaintext database.
+        assertFalse(File(context.noBackupFilesDir, "dpop_metadata").exists())
     }
 }

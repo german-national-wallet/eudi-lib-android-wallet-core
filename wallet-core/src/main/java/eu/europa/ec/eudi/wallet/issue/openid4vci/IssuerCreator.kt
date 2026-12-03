@@ -54,6 +54,7 @@ import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.DPopConfig
 import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.DPopSigner
 import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.KeyAttestedSecureAreaDpopSigner
 import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.SecureAreaDpopSigner
+import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.resolveProvisionalConfig
 import eu.europa.ec.eudi.wallet.internal.d
 import eu.europa.ec.eudi.wallet.internal.e
 import eu.europa.ec.eudi.wallet.internal.i
@@ -435,7 +436,7 @@ internal class IssuerCreator(
                     object : VciProvisionDPoPSigner {
                         override val popAlgorithm = JwsAlgorithm(signingAlg.joseAlgorithmIdentifier!!)
                         override suspend fun invoke(authorizationServer: HttpsUrl): Signer<JWK> {
-                            val provisionalConfig = DPopConfig.Default.make(context)
+                            val provisionalConfig = cfg.resolveProvisionalConfig(context)
                             val provisionalSigner =
                                 SecureAreaDpopSigner(provisionalConfig, listOf(signingAlg), logger)
                             return KeyAttestedSecureAreaDpopSigner(
@@ -592,7 +593,7 @@ internal class IssuerCreator(
                     object : VciProvisionDPoPSigner {
                         override val popAlgorithm = JwsAlgorithm(signingAlg.joseAlgorithmIdentifier!!)
                         override suspend fun invoke(authorizationServer: HttpsUrl): Signer<JWK> {
-                            val provisionalConfig = DPopConfig.Default.make(context)
+                            val provisionalConfig = cfg.resolveProvisionalConfig(context)
                             val provisionalSigner =
                                 SecureAreaDpopSigner(provisionalConfig, listOf(signingAlg), logger)
                             return KeyAttestedSecureAreaDpopSigner(

@@ -269,6 +269,14 @@ sealed interface DPopConfig {
 }
 
 /**
+ * The configuration of the provisional DPoP key: [DPopConfig.KeyAttested.provisionalConfig] when
+ * set, otherwise [DPopConfig.Default].
+ */
+internal suspend fun DPopConfig.KeyAttested.resolveProvisionalConfig(
+    context: android.content.Context,
+): DPopConfig.Custom = provisionalConfig ?: DPopConfig.Default.make(context)
+
+/**
  * Functional interface for providing unlock data for DPoP keys stored in a secure area.
  *
  * This interface is used to obtain [KeyUnlockData] when a DPoP key needs to be accessed
