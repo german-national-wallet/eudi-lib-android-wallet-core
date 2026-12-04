@@ -37,6 +37,7 @@ import eu.europa.ec.eudi.openid4vci.SubmissionOutcome
 import eu.europa.ec.eudi.openid4vci.TransactionId
 import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.DPopConfig
 import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.SecureAreaDpopSigner
+import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.AuthorizationSnapshot
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.StoredDeferredContext
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.StoredIssuerRegistration
 import eu.europa.ec.eudi.wallet.logging.Logger
@@ -100,6 +101,9 @@ internal fun DeferredContextFactory(
  * @property keyAliases List of key aliases used in the deferred issuance process.
  * @property clientAttestationPopKeyId The client attestation PoP key ID, if any.
  * @property dPoPKeyAlias The DPoP key alias used during issuance, if any.
+ * @property authorizationSnapshot When the authorization behind the refresh token was first obtained and the
+ * token response claims kept with it, so the issuance metadata stored when the credential arrives still has them. Null
+ * if unknown, e.g. for a context stored before this property existed.
  */
 internal data class DeferredContext(
     val issuanceContext: DeferredIssuanceContext,
@@ -110,7 +114,8 @@ internal data class DeferredContext(
     val credentialEndpoint: String? = null,
     val replacesDocumentId: String? = null,
     val interactingParty: StoredIssuerRegistration? = null,
-    val isUserTriggered: Boolean? = null
+    val isUserTriggered: Boolean? = null,
+    val authorizationSnapshot: AuthorizationSnapshot? = null,
 ) {
     companion object
 }
@@ -220,7 +225,10 @@ internal fun DeferredContext.Companion.fromBytes(
         credentialEndpoint = dto.credentialEndpoint,
         replacesDocumentId = dto.replacesDocumentId,
         interactingParty = dto.interactingParty,
-        isUserTriggered = dto.isUserTriggered
+        isUserTriggered = dto.isUserTriggered,
+        authorizationSnapshot = if (dto.authorizationIssuedAt != null || dto.authorizationClaims != null) {
+            AuthorizationSnapshot(dto.authorizationIssuedAt, dto.authorizationClaims)
+        } else null
     )
 }
 
@@ -250,7 +258,9 @@ internal fun DeferredContext.toBytes(): ByteArray {
         credentialEndpoint = credentialEndpoint,
         replacesDocumentId = replacesDocumentId,
         interactingParty = interactingParty,
-        isUserTriggered = isUserTriggered
+        isUserTriggered = isUserTriggered,
+        authorizationIssuedAt = authorizationSnapshot?.issuedAt,
+        authorizationClaims = authorizationSnapshot?.claims
     )
 
     return Json.encodeToString(dto).toByteArray(Charsets.UTF_8)

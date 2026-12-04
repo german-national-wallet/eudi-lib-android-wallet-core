@@ -96,6 +96,18 @@ interface OpenId4VciManager {
      */
     suspend fun resolveIssuerRegistration(documentId: DocumentId): Result<RegistrationCertificateResult>
 
+    /**
+     * Provides the authorization behind a previously issued [documentId]: when it was first obtained and the
+     * token response claims named in [Config.tokenResponseClaimsToKeep], as stored at issuance. The values are
+     * not changed when new credentials are fetched with the refresh token.
+     *
+     * @param documentId the identifier of the issued document
+     * @return success with the [AuthorizationInfo], or success with null when it is not known: no issuance
+     *   metadata is stored for [documentId], or it was stored before the authorization was kept; or a
+     *   failure carrying the underlying error when the stored metadata could not be read
+     */
+    suspend fun getAuthorizationInfo(documentId: DocumentId): Result<AuthorizationInfo?>
+
 
     /**
      * Issue a document using a configuration identifier.
@@ -713,6 +725,15 @@ interface OpenId4VciManager {
      *           when issuer trust is not configured).
      *
      *           @see Builder.withIssuerMetadataPolicy
+     * @property tokenResponseClaimsToKeep names of token response claims the library does not recognize that are
+     *           stored with the authorization of an issued document and can be read back with
+     *           [OpenId4VciManager.getAuthorizationInfo]. The claims of the token response that obtained the
+     *           authorization are kept for the life of the document, they are not replaced when the tokens
+     *           are refreshed.
+     *
+     *           **Default:** none
+     *
+     *           @see Builder.withTokenResponseClaimsToKeep
      */
     data class Config @JvmOverloads constructor(
         val clientAuthenticationType: ClientAuthenticationType,
@@ -729,6 +750,7 @@ interface OpenId4VciManager {
         val supportedCredentialReusePolicies: CredentialReusePolicies? = null,
         val issuanceProofProfile: IssuanceProofProfile = IssuanceProofProfile.Etsi,
         val issuerMetadataPolicy: IssuerMetadataPolicy? = null,
+        val tokenResponseClaimsToKeep: Set<String> = emptySet(),
     ) {
         /**
          * PAR usage for the OpenId4Vci issuer
@@ -852,6 +874,8 @@ interface OpenId4VciManager {
             var issuanceProofProfile: IssuanceProofProfile? = null
 
             var issuerMetadataPolicy: IssuerMetadataPolicy? = null
+
+            var tokenResponseClaimsToKeep: Set<String> = emptySet()
 
             /**
              * Set the client authentication type
@@ -1076,6 +1100,22 @@ interface OpenId4VciManager {
             }
 
             /**
+             * Set the names of the token response claims to keep with the authorization of an issued document.
+             *
+             * The token endpoint may return claims the library does not recognize. The ones named here are
+             * read from the response that obtained the authorization, stored with the document, and available
+             * through [OpenId4VciManager.getAuthorizationInfo] together with the time of the authorization.
+             * They are kept as they were when the authorization was obtained: refreshing the tokens to
+             * issue new credentials does not change them.
+             *
+             * @param names the names of the claims to keep
+             * @return This builder instance for method chaining
+             */
+            fun withTokenResponseClaimsToKeep(vararg names: String) = apply {
+                this.tokenResponseClaimsToKeep = names.toSet()
+            }
+
+            /**
              * Build the [Config]
              * @return the [Config]
              */
@@ -1101,6 +1141,7 @@ interface OpenId4VciManager {
                     supportedCredentialReusePolicies = supportedCredentialReusePolicies,
                     issuanceProofProfile = resolvedProfile,
                     issuerMetadataPolicy = issuerMetadataPolicy,
+                    tokenResponseClaimsToKeep = tokenResponseClaimsToKeep,
                 )
             }
         }

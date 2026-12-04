@@ -28,6 +28,7 @@ import eu.europa.ec.eudi.wallet.document.UnsignedDocument
 import eu.europa.ec.eudi.wallet.internal.d
 import eu.europa.ec.eudi.wallet.issue.openid4vci.IssueEvent.Companion.failure
 import eu.europa.ec.eudi.wallet.issue.openid4vci.OpenId4VciManager.Companion.TAG
+import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.AuthorizationSnapshot
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.IssuanceMetadata
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.StoredIssuerRegistration
 import eu.europa.ec.eudi.wallet.logging.Logger
@@ -59,6 +60,8 @@ internal class ProcessResponse(
     val issuerTrustConfig: IssuerTrustConfig? = null,
     val interactingParty: StoredIssuerRegistration? = null,
     val isUserTriggered: Boolean? = null,
+    // Taken from the authorization, not from authorizedRequest, whose timestamp and claims a refresh has replaced
+    val authorizationSnapshot: AuthorizationSnapshot = AuthorizationSnapshot.of(authorizedRequest, emptySet()),
 ) {
 
     suspend fun process(response: SubmitRequest.Response) {
@@ -167,7 +170,8 @@ internal class ProcessResponse(
                     credentialConfigurationIdentifier = documentToConfigurationMap[unsignedDocument]?.first?.configurationIdentifier?.value,
                     credentialEndpoint = issuer.credentialOffer.credentialIssuerMetadata.credentialEndpoint.toString(),
                     interactingParty = interactingParty,
-                    isUserTriggered = isUserTriggered
+                    isUserTriggered = isUserTriggered,
+                    authorizationSnapshot = authorizationSnapshot
                 )
 
                 documentManager.storeDeferredDocument(
@@ -249,7 +253,9 @@ internal class ProcessResponse(
                     it::class.simpleName
                 },
                 issuerIdentifier = interactingParty?.toRegistrationCertificate()?.structuredIdentifier(),
-                issuerName = interactingParty?.toRegistrationCertificate()?.interactingPartyName()
+                issuerName = interactingParty?.toRegistrationCertificate()?.interactingPartyName(),
+                authorizationIssuedAt = authorizationSnapshot.issuedAt,
+                authorizationClaims = authorizationSnapshot.claims,
             )
 
             val table = issuanceMetadataStorage.getTable(IssuanceMetadata.STORAGE_TABLE_SPEC)

@@ -16,6 +16,8 @@
 
 package eu.europa.ec.eudi.wallet.issue.openid4vci.reissue
 
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -116,6 +118,45 @@ class IssuanceMetadataTest {
 
         assertEquals("pre-authorized_code", restored.grantType)
         assertEquals(original, restored)
+    }
+
+    @Test
+    fun `toByteArray and fromByteArray round-trip preserves the authorization time and claims`() {
+        val original = createMetadata().copy(
+            authorizationIssuedAt = 1700000000L,
+            authorizationClaims = JsonObject(mapOf("authorization_expires_in" to JsonPrimitive(63071987L))),
+        )
+
+        val restored = IssuanceMetadata.fromByteArray(original.toByteArray())
+
+        assertEquals(1700000000L, restored.authorizationIssuedAt)
+        assertEquals(JsonObject(mapOf("authorization_expires_in" to JsonPrimitive(63071987L))), restored.authorizationClaims)
+        assertEquals(original, restored)
+    }
+
+    @Test
+    fun `metadata stored without an authorization lifetime reads it as null`() {
+        val stored = """
+            {
+              "credentialIssuerId": "https://issuer.example.com",
+              "credentialConfigurationIdentifier": "org.iso.18013.5.1.mDL",
+              "credentialEndpoint": "https://issuer.example.com/credential",
+              "tokenEndpoint": "https://auth.example.com/token",
+              "authorizationServerId": "https://auth.example.com",
+              "clientId": "wallet-client",
+              "popKeyAliases": ["key-alias-1"],
+              "accessToken": "access-token-123",
+              "accessTokenType": "DPoP",
+              "refreshToken": "refresh-token-456",
+              "tokenTimestamp": 1700000000,
+              "grantType": "authorization_code"
+            }
+        """.trimIndent()
+
+        val restored = IssuanceMetadata.fromByteArray(stored.toByteArray())
+
+        assertNull(restored.authorizationIssuedAt)
+        assertNull(restored.authorizationClaims)
     }
 
     @Test
