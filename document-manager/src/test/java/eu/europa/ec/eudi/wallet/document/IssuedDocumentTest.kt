@@ -539,11 +539,14 @@ class IssuedDocumentTest {
             alias = "onetime-credential",
             usageCount = 0
         )
+        every { credential.identifier } returns "onetime-credential"
+        val remaining = createMockCredential(alias = "remaining-credential", usageCount = 0)
+        every { remaining.identifier } returns "remaining-credential"
 
         // Create a mock document that can track credential deletions
         val baseDocument = createMockBaseDocument(
             credentialPolicy = CreateDocumentSettings.CredentialPolicy.OnceOnly(),
-            certifiedCredentials = listOf(credential)
+            certifiedCredentials = listOf(credential, remaining)
         )
 
         // Setup a counter to track if the policy was applied
@@ -766,8 +769,9 @@ class IssuedDocumentTest {
             )
         }
 
-        // Verify OnceOnly policy was applied
-        assert(policyApplied) { "OnceOnly policy wasn't applied" }
+        // The last one-time credential is kept, marked as used
+        assert(!policyApplied) { "The last OnceOnly credential was deleted" }
+        coVerify(exactly = 1) { credential.increaseUsageCount() }
 
         unmockkObject(Cbor, EcPublicKey.Companion)
     }
@@ -873,4 +877,123 @@ class IssuedDocumentTest {
             unmockkObject(Cbor, EcPublicKey.Companion)
         }
 
+    private fun onceOnlyDocument(vararg credentials: SecureAreaBoundCredential) =
+        createMockIssuedDocument(
+            createMockBaseDocument(
+                credentialPolicy = CreateDocumentSettings.CredentialPolicy.OnceOnly(),
+                certifiedCredentials = credentials.toList()
+            )
+        )
+
+    @Test
+    fun `consumingCredential keeps the last OnceOnly credential marked as used`() = runTest {
+        val credential = createMockCredential(alias = "last", usageCount = 0)
+        val document = onceOnlyDocument(credential)
+
+        assert(document.consumingCredential { }.isSuccess)
+
+        coVerify(exactly = 1) { credential.increaseUsageCount() }
+        coVerify(exactly = 0) { document.baseDocument.deleteCredential(any()) }
+    }
+
+    @Test
+    fun `consumingCredential keeps the last usable credential when the other unused ones are not usable`() = runTest {
+        val last = createMockCredential(alias = "last", usageCount = 0)
+        every { last.identifier } returns "last"
+        val invalidated = createMockCredential(alias = "invalidated", usageCount = 0, isInvalidated = true)
+        every { invalidated.identifier } returns "invalidated"
+        val otherDomain = createMockCredential(alias = "other", usageCount = 0, domain = "other-domain")
+        every { otherDomain.identifier } returns "other"
+        val document = onceOnlyDocument(last, invalidated, otherDomain)
+
+        assert(document.consumingCredential { }.isSuccess)
+
+        coVerify(exactly = 1) { last.increaseUsageCount() }
+        coVerify(exactly = 0) { document.baseDocument.deleteCredential(any()) }
+    }
+
+    @Test
+    fun `a kept used credential is neither counted nor found but is the newest credential`() = runTest {
+        val kept = createMockCredential(alias = "kept", usageCount = 1)
+        val document = onceOnlyDocument(kept)
+
+        assert(document.credentialsCount() == 0)
+        assertNull(document.findCredential())
+        assert(document.findNewestCredential() === kept)
+    }
+
+    @Test
+    fun `findNewestCredential returns the credential valid from the latest time`() = runTest {
+        val now = Clock.System.now()
+        val older = createMockCredential(alias = "older", now = now.minus(10.days), validUntil = now.minus(1.days))
+        val newer = createMockCredential(alias = "newer", now = now.minus(2.days), validUntil = now.minus(1.days))
+        val document = createMockIssuedDocument(
+            createMockBaseDocument(certifiedCredentials = listOf(older, newer))
+        )
+
+        assert(document.findNewestCredential() === newer)
+    }
+
+    @Test
+    fun `needsRenewal is true when every credential has expired`() = runTest {
+        val now = Clock.System.now()
+        val expired = createMockCredential(alias = "expired", now = now.minus(10.days), validUntil = now.minus(1.days))
+        val document = createMockIssuedDocument(
+            createMockBaseDocument(certifiedCredentials = listOf(expired))
+        )
+
+        assert(document.needsRenewal())
+    }
+
+    @Test
+    fun `needsRenewal is true when the OnceOnly credentials are used up`() = runTest {
+        val document = onceOnlyDocument(createMockCredential(alias = "used", usageCount = 1))
+
+        assert(document.needsRenewal())
+    }
+
+    @Test
+    fun `a kept credential that is used and expired still needs renewal and is the newest`() = runTest {
+        val now = Clock.System.now()
+        val kept = createMockCredential(
+            alias = "kept", usageCount = 1, now = now.minus(10.days), validUntil = now.minus(1.days)
+        )
+        val document = onceOnlyDocument(kept)
+
+        assertNull(document.findCredential())
+        assert(document.needsRenewal())
+        assert(document.findNewestCredential() === kept)
+    }
+
+    @Test
+    fun `needsRenewal is false while a credential is usable`() = runTest {
+        val now = Clock.System.now()
+        val document = onceOnlyDocument(
+            createMockCredential(alias = "used", usageCount = 1),
+            createMockCredential(alias = "valid", usageCount = 0, now = now),
+        )
+
+        assert(!document.needsRenewal())
+    }
+
+    @Test
+    fun `needsRenewal is false for a credential that is not valid yet`() = runTest {
+        val now = Clock.System.now()
+        val notYetValid = createMockCredential(alias = "future", validFrom = now.plus(1.days), validUntil = now.plus(5.days))
+        val document = onceOnlyDocument(notYetValid)
+
+        assert(!document.needsRenewal())
+    }
+
+    @Test
+    fun `needsRenewal is false without credentials or with invalidated keys only`() = runTest {
+        val now = Clock.System.now()
+        val invalidated = createMockCredential(
+            alias = "invalidated", isInvalidated = true, now = now.minus(10.days), validUntil = now.minus(1.days)
+        )
+
+        assert(!onceOnlyDocument().needsRenewal())
+        assert(!onceOnlyDocument(invalidated).needsRenewal())
+        assertNull(onceOnlyDocument(invalidated).findNewestCredential())
+    }
 }

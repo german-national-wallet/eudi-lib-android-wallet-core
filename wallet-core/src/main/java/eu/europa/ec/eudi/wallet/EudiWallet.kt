@@ -598,7 +598,8 @@ interface EudiWallet : DocumentManager, PresentationManager, DocumentStatusResol
                         readerTrustStore = readerTrustStore,
                         readerAuthPolicy = readerAuthPolicy,
                         logger = loggerObj,
-                        transactionDataTypes = openId4VpConfig.transactionDataTypes
+                        transactionDataTypes = openId4VpConfig.transactionDataTypes,
+                        offerForRenewal = openId4VpConfig.offerForRenewal,
                     ).apply {
                         wrpRegistrationValidator = registrationValidator
                         this.resolvedRegistration = resolvedRegistration
