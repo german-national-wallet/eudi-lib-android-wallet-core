@@ -548,6 +548,7 @@ internal class DefaultOpenId4VciManager(
                     issuanceMetadata.credentialIssuerId,
                     listOf(CredentialConfigurationIdentifier(issuanceMetadata.credentialConfigurationIdentifier)),
                     existingDpopKeyAlias = issuanceMetadata.dPoPKeyAlias,
+                    authorizationServerId = issuanceMetadata.authorizationServerId,
                 )
             }
         }
