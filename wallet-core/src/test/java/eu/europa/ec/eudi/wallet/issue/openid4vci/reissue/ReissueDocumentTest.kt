@@ -271,7 +271,7 @@ class ReissueDocumentTest {
             )
         ) {
             every { this@spyk.issuerCreator } returns mockk {
-                coEvery { createIssuer(any<String>(), any(), any()) } returns IssuerCreation(
+                coEvery { createIssuer(any<String>(), any(), any(), any()) } returns IssuerCreation(
                     issuer,
                     null
                 )

@@ -30,6 +30,7 @@ import eu.europa.ec.eudi.wallet.issue.openid4vci.dpop.DPopConfig
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.IssuanceMetadata
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.ReissuanceAuthorizationException
 import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
 import io.mockk.mockk
 import io.mockk.spyk
@@ -79,6 +80,17 @@ class ReissueDocumentTokenRotationTest {
             )
         }
     }
+
+    @Test
+    fun `a re-issuance uses the authorization server that issued the tokens`() =
+        runBlocking {
+            store("mdoc", refreshToken = "rt-0")
+            val creator = issuerCreator(rotatingIssuer)
+
+            manager(rotatingIssuer, creator).reissue("mdoc")
+
+            coVerify { creator.createIssuer(any<String>(), any(), any(), "https://auth.example.com") }
+        }
 
     @Test
     fun `a rotated refresh token is stored for every document of the authorization even when issuance then fails`() =
@@ -158,13 +170,14 @@ class ReissueDocumentTokenRotationTest {
         assertEquals("rt-0", load("mdoc").refreshToken)
     }
 
-    private fun manager(issuer: Issuer): DefaultOpenId4VciManager {
-        val issuerCreator = mockk<IssuerCreator>(relaxed = true) {
-            coEvery { createIssuer(any<String>(), any(), any()) } returns IssuerCreation(
-                issuer,
-                null
-            )
-        }
+    private fun issuerCreator(issuer: Issuer) = mockk<IssuerCreator>(relaxed = true) {
+        coEvery { createIssuer(any<String>(), any(), any(), any()) } returns IssuerCreation(
+            issuer,
+            null
+        )
+    }
+
+    private fun manager(issuer: Issuer, issuerCreator: IssuerCreator = issuerCreator(issuer)): DefaultOpenId4VciManager {
         return spyk(
             DefaultOpenId4VciManager(
                 context = mockk(relaxed = true),
