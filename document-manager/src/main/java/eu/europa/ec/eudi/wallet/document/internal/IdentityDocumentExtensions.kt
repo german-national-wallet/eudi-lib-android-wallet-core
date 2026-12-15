@@ -25,7 +25,25 @@ import eu.europa.ec.eudi.wallet.document.format.MsoMdocFormat
 import eu.europa.ec.eudi.wallet.document.format.SdJwtVcFormat
 import eu.europa.ec.eudi.wallet.document.metadata.IssuerMetadata
 import kotlin.time.Instant
+import org.multipaz.credential.SecureAreaBoundCredential
 import org.multipaz.document.Document as IdentityDocument
+
+/**
+ * The certified credentials of this document for the document manager [domain] whose keys are
+ * still valid, used or not.
+ */
+@JvmSynthetic
+internal suspend fun IdentityDocument.storedCredentials(domain: String): List<SecureAreaBoundCredential> =
+    getCertifiedCredentials()
+        .filterIsInstance<SecureAreaBoundCredential>()
+        .filterNot {
+            try {
+                it.secureArea.getKeyInvalidated(it.alias)
+            } catch (_: IllegalArgumentException) {
+                true // key no longer exists — treat as invalidated
+            }
+        }
+        .filter { it.domain == domain }
 
 /**
  * The application metadata

@@ -25,6 +25,7 @@ import eu.europa.ec.eudi.openid4vp.ResolvedRequestObject
 import eu.europa.ec.eudi.openid4vp.VerifiablePresentation
 import eu.europa.ec.eudi.openid4vp.VerifiablePresentations
 import eu.europa.ec.eudi.openid4vp.dcql.QueryId
+import eu.europa.ec.eudi.wallet.document.DocumentId
 import eu.europa.ec.eudi.wallet.document.DocumentManager
 import eu.europa.ec.eudi.wallet.internal.getSessionTranscriptBytes
 import eu.europa.ec.eudi.wallet.internal.verifiablePresentationForMsoMdoc
@@ -64,6 +65,9 @@ import org.multipaz.trustmanagement.TrustMetadata
  * @param wrpRegistration the relying party's registration information resolved for
  *   this request, or null when none was available. Exposed uniformly through
  *   [RequestProcessor.ProcessedRequest.Success.wrpRegistration].
+ * @property documentsNeedingRenewal the ids of the matched documents that need renewal
+ *   before they can be presented. [generateResponse] fails for a selection that contains one;
+ *   re-issue them and process the request again.
  */
 class ProcessedDcqlRequest(
     val resolvedRequestObject: ResolvedRequestObject,
@@ -74,7 +78,8 @@ class ProcessedDcqlRequest(
     val msoMdocNonce: String,
     private val readerAuthPolicy: ReaderAuthPolicy,
     private val multipleByQueryId: Map<QueryId, Boolean> = emptyMap(),
-    wrpRegistration: RegistrationCertificateResult? = null
+    wrpRegistration: RegistrationCertificateResult? = null,
+    val documentsNeedingRenewal: Set<DocumentId> = emptySet(),
 ) : RequestProcessor.ProcessedRequest.Success(
     presentmentData = presentmentData,
     requester = requester,
@@ -138,6 +143,15 @@ class ProcessedDcqlRequest(
             return ResponseResult.Failure(
                 IllegalStateException("Selection does not satisfy verifier request: $error"),
             )
+        }
+
+        if (documentsNeedingRenewal.isNotEmpty()) {
+            val ids = selection.matches
+                .map { it.credential.document.identifier }
+                .filter { it in documentsNeedingRenewal }
+            if (ids.isNotEmpty()) {
+                return ResponseResult.Failure(DocumentsNeedRenewalException(ids))
+            }
         }
 
         // Reader authentication policy enforcement
@@ -231,8 +245,8 @@ class ProcessedDcqlRequest(
      * Returns a copy of this request with its presentment tree replaced by [presentmentData],
      * preserving the resolved request, document manager, requester, trust metadata, nonce,
      * per-query `multiple` flags (so the `multiple`-aware [presentmentSelections] logic is kept) and
-     * the resolved relying party registration. Useful for narrowing the offered credentials to a
-     * previously made selection.
+     * the resolved relying party registration and [documentsNeedingRenewal]. Useful for narrowing
+     * the offered credentials to a previously made selection.
      */
     fun withPresentmentData(presentmentData: CredentialQueryResult): ProcessedDcqlRequest =
         ProcessedDcqlRequest(
@@ -244,7 +258,8 @@ class ProcessedDcqlRequest(
             msoMdocNonce = msoMdocNonce,
             readerAuthPolicy = readerAuthPolicy,
             multipleByQueryId = multipleByQueryId,
-            wrpRegistration = wrpRegistration as? RegistrationCertificateResult
+            wrpRegistration = wrpRegistration as? RegistrationCertificateResult,
+            documentsNeedingRenewal = documentsNeedingRenewal,
         )
 }
 

@@ -30,6 +30,7 @@ import eu.europa.ec.eudi.openid4vp.dcql.QueryId
 import eu.europa.ec.eudi.openid4vp.dcql.metaMsoMdoc
 import eu.europa.ec.eudi.openid4vp.dcql.metaSdJwtVc
 import eu.europa.ec.eudi.openid4vp.legalName
+import eu.europa.ec.eudi.wallet.document.DocumentId
 import eu.europa.ec.eudi.wallet.document.DocumentManager
 import eu.europa.ec.eudi.wallet.document.IssuedDocument
 import eu.europa.ec.eudi.wallet.document.format.DocumentFormat
@@ -60,6 +61,7 @@ import kotlinx.serialization.json.JsonPrimitive
 import org.multipaz.claim.Claim
 import org.multipaz.claim.JsonClaim
 import org.multipaz.claim.findMatchingClaim
+import org.multipaz.credential.SecureAreaBoundCredential
 import org.multipaz.openid.dcql.DcqlCredentialQuery
 import org.multipaz.presentment.CredentialMatchSourceOpenID4VP
 import org.multipaz.presentment.CredentialQueryResult
@@ -90,13 +92,18 @@ import org.multipaz.sdjwt.credential.SdJwtVcCredential
  *   [eu.europa.ec.eudi.wallet.transfer.openId4vp.OpenId4VpConfig.transactionDataTypes]; left empty,
  *   every request that contains transaction data is rejected with `invalid_transaction_data`,
  *   whatever the configuration declares.
+ * @property offerForRenewal Decides which documents that need renewal
+ *   ([IssuedDocument.needsRenewal]) are matched, with their newest credential, so the user can
+ *   consent before re-issuance. Their ids are reported in
+ *   [ProcessedDcqlRequest.documentsNeedingRenewal]. When null, such documents are not matched.
  */
 class DcqlRequestProcessor(
     private val documentManager: DocumentManager,
     internal val readerTrustStore: ReaderTrustStore?,
     private val readerAuthPolicy: ReaderAuthPolicy,
     private var logger: Logger? = null,
-    private val transactionDataTypes: List<TransactionDataType> = emptyList()
+    private val transactionDataTypes: List<TransactionDataType> = emptyList(),
+    private val offerForRenewal: ((IssuedDocument) -> Boolean)? = null,
 ) : RequestProcessor {
 
     private val credentialSetsMatcher = CredentialSetsMatcher()
@@ -166,9 +173,10 @@ class DcqlRequestProcessor(
             )
 
             // Find candidate matches for each credential query.
+            val documentsNeedingRenewal = mutableSetOf<DocumentId>()
             val candidatesByQueryId: Map<QueryId, List<CredentialPresentmentSetOptionMemberMatch>> =
                 credentials.value.associate { query ->
-                    query.id to findMatchesForQuery(query)
+                    query.id to findMatchesForQuery(query, documentsNeedingRenewal)
                 }
 
             // Assign each transaction data to the Credentials that will carry its hash.
@@ -199,7 +207,8 @@ class DcqlRequestProcessor(
                 msoMdocNonce = generateJarmNonce(),
                 readerAuthPolicy = readerAuthPolicy,
                 multipleByQueryId = multipleByQueryId,
-                wrpRegistration = wrpRegistration
+                wrpRegistration = wrpRegistration,
+                documentsNeedingRenewal = documentsNeedingRenewal,
             )
         } catch (e: Throwable) {
             logger?.e(TAG, "DCQL process failed", e)
@@ -243,13 +252,13 @@ class DcqlRequestProcessor(
      * `claim_sets` first-match semantics (DCQL §6.4.1).
      */
     private suspend fun findMatchesForQuery(
-        query: CredentialQuery
+        query: CredentialQuery,
+        documentsNeedingRenewal: MutableSet<DocumentId>,
     ): List<CredentialPresentmentSetOptionMemberMatch> {
         val dcqlQuery: DcqlCredentialQuery = query.toDcqlCredentialQuery()
-        val candidates: List<IssuedDocument> = candidateDocumentsForQuery(query)
+        val candidates: List<Candidate> = candidateDocumentsForQuery(query)
 
-        return candidates.mapNotNull { issuedDoc ->
-            val secureCred = issuedDoc.findCredential() ?: return@mapNotNull null
+        return candidates.mapNotNull { (issuedDoc, secureCred, needsRenewal) ->
 
             // When the verifier requires a cryptographic holder binding proof, an
             // SD-JWT credential without a `cnf` claim cannot satisfy the request —
@@ -274,6 +283,8 @@ class DcqlRequestProcessor(
             // disclose, honouring `claim_sets` first-match semantics (§6.4.1).
             val matchedClaims: Map<RequestedClaim, Claim> =
                 resolveClaimsToDisclose(dcqlQuery, credClaims) ?: return@mapNotNull null
+
+            if (needsRenewal) documentsNeedingRenewal += issuedDoc.id
 
             CredentialPresentmentSetOptionMemberMatch(
                 credential = secureCred,
@@ -529,7 +540,7 @@ class DcqlRequestProcessor(
      *
      * Throws on unsupported formats.
      */
-    private suspend fun candidateDocumentsForQuery(query: CredentialQuery): List<IssuedDocument> {
+    private suspend fun candidateDocumentsForQuery(query: CredentialQuery): List<Candidate> {
         return when (query.format) {
             Format.MsoMdoc -> {
                 val docType = requireNotNull(query.metaMsoMdoc?.doctypeValue?.value) {
@@ -548,12 +559,26 @@ class DcqlRequestProcessor(
         }
     }
 
-    private suspend fun findDocumentsByFormat(format: DocumentFormat): List<IssuedDocument> {
+    private suspend fun findDocumentsByFormat(format: DocumentFormat): List<Candidate> {
         return documentManager.getDocuments()
             .filter { it.format == format }
             .filterIsInstance<IssuedDocument>()
-            .filter { it.findCredential() != null }
+            .mapNotNull { it.toCandidate() }
     }
+
+    private suspend fun IssuedDocument.toCandidate(): Candidate? {
+        findCredential()?.let { return Candidate(this, it, needsRenewal = false) }
+        val offer = offerForRenewal ?: return null
+        if (!needsRenewal() || !offer(this)) return null
+        return findNewestCredential()?.let { Candidate(this, it, needsRenewal = true) }
+    }
+
+    /** A document to match with the credential to match it by. */
+    private data class Candidate(
+        val document: IssuedDocument,
+        val credential: SecureAreaBoundCredential,
+        val needsRenewal: Boolean,
+    )
 
     companion object {
         private const val TAG = "DcqlRequestProcessor"

@@ -22,6 +22,7 @@ import eu.europa.ec.eudi.wallet.document.internal.CredentialPolicyApplier
 import eu.europa.ec.eudi.wallet.document.internal.applicationMetadata
 import eu.europa.ec.eudi.wallet.document.internal.createdAt
 import eu.europa.ec.eudi.wallet.document.internal.documentManagerId
+import eu.europa.ec.eudi.wallet.document.internal.storedCredentials
 import eu.europa.ec.eudi.wallet.document.internal.documentName
 import eu.europa.ec.eudi.wallet.document.internal.format
 import eu.europa.ec.eudi.wallet.document.internal.issuedAt
@@ -100,7 +101,8 @@ class IssuedDocument(
      * The credential policy associated with this document.
      *
      * This property determines how credentials are managed after cryptographic operations:
-     * - [CreateDocumentSettings.CredentialPolicy.OnceOnly]: The credential is deleted after use
+     * - [CreateDocumentSettings.CredentialPolicy.OnceOnly]: The credential is deleted after use,
+     *   except the last one, which is kept marked as used
      * - [CreateDocumentSettings.CredentialPolicy.RotatingBatch]: The credential's usage count is incremented after use
      *
      * @see CreateDocumentSettings.CredentialPolicy
@@ -129,24 +131,37 @@ class IssuedDocument(
      * @return A list of [SecureAreaBoundCredential] objects that pass structural validity checks
      */
     suspend fun getCredentials(): List<SecureAreaBoundCredential> {
-        return baseDocument.getCertifiedCredentials()
-            .filterIsInstance<SecureAreaBoundCredential>()
-            .filterNot {
-                try {
-                    it.secureArea.getKeyInvalidated(it.alias)
-                } catch (_: IllegalArgumentException) {
-                    true // key no longer exists — treat as invalidated
-                }
-            }
-            .filter { it.domain == documentManagerId }
-            .filter {
-                when (credentialPolicy) {
-                    is CreateDocumentSettings.CredentialPolicy.LimitedTime,
-                    is CreateDocumentSettings.CredentialPolicy.RotatingBatch -> true
-                    is CreateDocumentSettings.CredentialPolicy.OnceOnly -> it.usageCount == 0
-                }
-            }
+        return storedCredentials().filterNot { it.isUsedUp() }
     }
+
+    /**
+     * Returns the newest stored credential regardless of its validity period or use, or null when
+     * the document has none. Credentials with an invalidated key are not considered.
+     *
+     * For display and request matching only: never sign with it. Use [findCredential] for that.
+     */
+    suspend fun findNewestCredential(): SecureAreaBoundCredential? =
+        storedCredentials().maxWithOrNull(compareBy({ it.validFrom }, { it.validUntil }))
+
+    /**
+     * Whether the document has to be re-issued to be presented again: it has at least one stored
+     * credential, and every one of them has expired or, under
+     * [CreateDocumentSettings.CredentialPolicy.OnceOnly], been used. A credential that is not
+     * valid yet, or whose key is invalidated, does not make the document need renewal.
+     *
+     * @param now Optional timestamp to evaluate at. If null, the current time is used.
+     */
+    suspend fun needsRenewal(now: Instant? = null): Boolean {
+        val at = now?.toKotlinInstant() ?: Clock.System.now()
+        val stored = storedCredentials()
+        return stored.isNotEmpty() && stored.all { it.isUsedUp() || at > it.validUntil }
+    }
+
+    private suspend fun storedCredentials(): List<SecureAreaBoundCredential> =
+        baseDocument.storedCredentials(documentManagerId)
+
+    private fun SecureAreaBoundCredential.isUsedUp(): Boolean =
+        credentialPolicy is CreateDocumentSettings.CredentialPolicy.OnceOnly && usageCount > 0
 
     /**
      * Finds the most appropriate credential for the current time or a specified time.
@@ -250,7 +265,8 @@ class IssuedDocument(
      *
      * This method finds a valid credential, executes the provided block with it,
      * and then applies the appropriate credential policy (either incrementing usage count
-     * for RotatingBatch or deleting the credential for OnceOnly).
+     * for RotatingBatch, deleting the credential for OnceOnly unless it is the last one, which is
+     * kept marked as used).
      *
      * @param T The return type of the operation
      * @param credentialContext The suspend function to execute with the credential as receiver
@@ -301,8 +317,8 @@ class IssuedDocument(
      * This method finds a valid credential, uses it to establish a shared secret with
      * the provided public key, and then applies the document's credential policy to the
      * used credential. This implementation follows the document's credential policy:
-     * for OnceOnly, the credential is deleted after use, and for RotatingBatch, the credential's
-     * usage count is incremented.
+     * for OnceOnly, the credential is deleted after use unless it is the last one, which is kept
+     * marked as used, and for RotatingBatch, the credential's usage count is incremented.
      *
      * @param otherPublicKey The public key of the other party as a byte array
      * @param keyUnlockData Optional data required to unlock the key if it's protected

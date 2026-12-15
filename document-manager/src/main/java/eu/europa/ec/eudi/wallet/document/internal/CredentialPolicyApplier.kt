@@ -52,11 +52,19 @@ internal fun interface CredentialPolicyApplier {
 
 /**
  * Implementation of [CredentialPolicyApplier] for one-time use policy.
- * Deletes the credential after it's used.
+ * Deletes the credential after it's used. The last unused credential is kept, marked as used, so
+ * the document can still be displayed and offered for renewal.
  */
 internal object OneTimeUsePolicyApplier : CredentialPolicyApplier {
     override suspend fun apply(document: Document, credential: Credential) {
-        document.deleteCredential(credential.identifier)
+        val othersUnused = document.storedCredentials(credential.domain).any {
+            it.identifier != credential.identifier && it.usageCount == 0
+        }
+        if (othersUnused) {
+            document.deleteCredential(credential.identifier)
+        } else {
+            credential.increaseUsageCount()
+        }
     }
 }
 

@@ -20,6 +20,7 @@ package eu.europa.ec.eudi.wallet.transfer.openId4vp
 
 import eu.europa.ec.eudi.openid4vp.HashAlgorithm
 import eu.europa.ec.eudi.openid4vp.ResponseMode
+import eu.europa.ec.eudi.wallet.document.IssuedDocument
 import eu.europa.ec.eudi.wallet.internal.TRANSACTION_DATA_HASH_ALGORITHMS
 import eu.europa.ec.eudi.wallet.transfer.openId4vp.transactionData.QesApprovalTransactionType
 import eu.europa.ec.eudi.wallet.transfer.openId4vp.transactionData.QesRequestTransactionType
@@ -113,6 +114,14 @@ class OpenId4VpConfig private constructor(private val builder: Builder) {
      * authorization request is rejected.
      */
     val errorDispatchPolicy: ErrorDispatchPolicy = builder.errorDispatchPolicy
+
+    /**
+     * Decides which documents that need renewal are offered for a remote presentation, so the user
+     * can consent before they are re-issued. Null, the default, offers none.
+     *
+     * @see eu.europa.ec.eudi.wallet.transfer.openId4vp.dcql.DcqlRequestProcessor
+     */
+    val offerForRenewal: ((IssuedDocument) -> Boolean)? = builder.offerForRenewal
 
     /**
      * Policy deciding to which verifiers the wallet sends a protocol-level error response
@@ -341,6 +350,19 @@ class OpenId4VpConfig private constructor(private val builder: Builder) {
          */
         fun withErrorDispatchPolicy(errorDispatchPolicy: ErrorDispatchPolicy) =
             apply { this.errorDispatchPolicy = errorDispatchPolicy }
+
+        var offerForRenewal: ((IssuedDocument) -> Boolean)? = null
+            private set
+
+        /**
+         * Sets which documents that need renewal ([IssuedDocument.needsRenewal]) are matched in a
+         * remote OpenID4VP presentation. Applies neither to proximity nor to DC API
+         * presentations. Defaults to null, which matches none.
+         *
+         * @param offerForRenewal returns true for a document that may be offered
+         */
+        fun withOfferForRenewal(offerForRenewal: ((IssuedDocument) -> Boolean)?) =
+            apply { this.offerForRenewal = offerForRenewal }
 
         /**
          * Builds the [OpenId4VpConfig].
