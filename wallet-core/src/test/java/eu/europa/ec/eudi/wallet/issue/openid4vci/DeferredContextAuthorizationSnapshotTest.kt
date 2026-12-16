@@ -37,8 +37,13 @@ import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.AuthorizationSnapshot
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.IssuanceMetadata
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.StoredDeferredContext
 import eu.europa.ec.eudi.wallet.logging.Logger
+import io.mockk.Runs
+import io.mockk.coEvery
+import io.mockk.coVerify
 import io.mockk.every
+import io.mockk.just
 import io.mockk.mockk
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
@@ -100,10 +105,47 @@ class DeferredContextAuthorizationSnapshotTest {
 
     @Test
     fun `the metadata stored when a deferred credential arrives keeps the authorization snapshot`() = runTest {
+        val arrived = processArrived(refreshToken = "rt")
+
+        assertEquals(emptyList<Throwable>(), arrived.logged.filterNotNull())
+        val metadata = IssuanceMetadata.fromByteArray(
+            arrived.storage.getTable(IssuanceMetadata.STORAGE_TABLE_SPEC).get("doc-id")!!.toByteArray()
+        )
+        assertEquals(1700000000L, metadata.authorizationIssuedAt)
+        assertEquals(claims, metadata.authorizationClaims)
+        assertEquals(1800000000L, metadata.tokenTimestamp)
+        coVerify { arrived.document.setReissuable(true) }
+    }
+
+    @Test
+    fun `a deferred credential issued without a refresh token is not reissuable`() = runTest {
+        val arrived = processArrived(refreshToken = null)
+
+        coVerify { arrived.document.setReissuable(false) }
+        coVerify(exactly = 0) { arrived.document.setReissuable(true) }
+    }
+
+    @Test
+    fun `a deferred credential is reported issued even when recording the flag is cancelled`() = runTest {
+        val arrived = processArrived(refreshToken = "rt", recordingFails = CancellationException("cancelled"))
+
+        assertEquals(listOf("doc-id"), arrived.results.map { (it as DeferredIssueResult.DocumentIssued).document.id })
+        coVerify(exactly = 0) { arrived.documentManager.deleteDocumentById(any()) }
+    }
+
+    private class Arrived(
+        val document: IssuedDocument,
+        val storage: EphemeralStorage,
+        val logged: List<Throwable?>,
+        val results: List<DeferredIssueResult>,
+        val documentManager: DocumentManager,
+    )
+
+    private suspend fun processArrived(refreshToken: String?, recordingFails: Throwable? = null): Arrived {
         // The tokens were refreshed after the authorization, so the request's timestamp is later
         val authorizedRequest = AuthorizedRequest(
             accessToken = AccessToken.Bearer("at", null),
-            refreshToken = RefreshToken("rt"),
+            refreshToken = refreshToken?.let { RefreshToken(it) },
             credentialIdentifiers = emptyMap(),
             timestamp = Instant.ofEpochSecond(1800000000L),
             authorizationServerDpopNonce = null,
@@ -138,6 +180,8 @@ class DeferredContextAuthorizationSnapshotTest {
             every { id } returns "doc-id"
             every { name } returns "Test Document"
             every { format } returns SdJwtVcFormat("test.vct")
+            if (recordingFails == null) coEvery { setReissuable(any()) } just Runs
+            else coEvery { setReissuable(any()) } throws recordingFails
         }
         val documentManager = mockk<DocumentManager>(relaxed = true) {
             every { storeIssuedDocument(any(), any()) } returns Outcome.success(issuedDocument)
@@ -149,24 +193,19 @@ class DeferredContextAuthorizationSnapshotTest {
                 logged.add(firstArg<Logger.Record>().thrown?.let { t -> generateSequence(t) { it.cause }.last() })
             }
         }
+        val results = mutableListOf<DeferredIssueResult>()
         val outcome = mockk<DeferredCredentialQueryOutcome.Issued> {
             every { credentials } returns listOf(IssuedCredential.string("credential"))
         }
 
         ProcessDeferredOutcome(
             documentManager = documentManager,
-            callback = OpenId4VciManager.OnResult { },
+            callback = OpenId4VciManager.OnResult { results.add(it) },
             deferredContext = deferredContext,
             logger = logger,
             issuanceMetadataStorage = storage,
         ).process(mockk<DeferredDocument>(relaxed = true), listOf("key-alias-1"), outcome)
 
-        assertEquals(emptyList<Throwable>(), logged.filterNotNull())
-        val metadata = IssuanceMetadata.fromByteArray(
-            storage.getTable(IssuanceMetadata.STORAGE_TABLE_SPEC).get("doc-id")!!.toByteArray()
-        )
-        assertEquals(1700000000L, metadata.authorizationIssuedAt)
-        assertEquals(claims, metadata.authorizationClaims)
-        assertEquals(1800000000L, metadata.tokenTimestamp)
+        return Arrived(issuedDocument, storage, logged, results, documentManager)
     }
 }
