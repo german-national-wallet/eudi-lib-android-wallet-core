@@ -23,9 +23,11 @@ import eu.europa.ec.eudi.wallet.document.DocumentManager
 import eu.europa.ec.eudi.wallet.internal.d
 import eu.europa.ec.eudi.wallet.issue.openid4vci.OpenId4VciManager.Companion.TAG
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.IssuanceMetadata
+import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.recordReissuable
 import eu.europa.ec.eudi.wallet.logging.Logger
 import eu.europa.ec.eudi.wallet.registration.structuredIdentifier
 import eu.europa.ec.eudi.wallet.transactionLogging.producers.interactingPartyName
+import kotlinx.coroutines.CancellationException
 import kotlinx.io.bytestring.ByteString
 import org.multipaz.storage.Storage
 import eu.europa.ec.eudi.wallet.trust.IssuerTrustConfig
@@ -95,9 +97,9 @@ internal class ProcessDeferredOutcome(
                         }
 
                         // Store issuance metadata so the new document can be re-issued later
-                        if (issuanceMetadataStorage != null && deferredContext != null) {
-                            storeIssuanceMetadata(document.id, deferredContext, keyAliases)
-                        }
+                        val reissuable = if (deferredContext == null) false
+                        else storeIssuanceMetadata(document.id, deferredContext, keyAliases)
+                        document.recordReissuable(reissuable, logger)
 
                         callback(DeferredIssueResult.DocumentIssued(document, trustResult))
                     }.onFailure { error ->
@@ -120,12 +122,12 @@ internal class ProcessDeferredOutcome(
         documentId: String,
         deferredContext: DeferredContext,
         keyAliases: List<String>,
-    ) {
-        val storage = issuanceMetadataStorage ?: return
-        val credentialConfigId = deferredContext.credentialConfigurationIdentifier ?: return
-        val credentialEndpoint = deferredContext.credentialEndpoint ?: return
+    ): Boolean? {
+        val storage = issuanceMetadataStorage ?: return false
+        val credentialConfigId = deferredContext.credentialConfigurationIdentifier ?: return false
+        val credentialEndpoint = deferredContext.credentialEndpoint ?: return false
 
-        runCatching {
+        return runCatching {
             val ctx = deferredContext.issuanceContext
             val cfg = ctx.config
             val tx = ctx.authorizedTransaction
@@ -168,6 +170,7 @@ internal class ProcessDeferredOutcome(
             table.insert(key = documentId, data = ByteString(issuanceMetadata.toByteArray()))
 
             logger?.d(TAG, "Stored issuance metadata for deferred document $documentId")
+            tx.authorizedRequest.refreshToken != null
         }.onFailure { error ->
             logger?.log(
                 Logger.Record(
@@ -178,6 +181,6 @@ internal class ProcessDeferredOutcome(
                     thrown = error
                 )
             )
-        }
+        }.getOrElse { if (it is CancellationException) null else false }
     }
 }

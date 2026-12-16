@@ -31,6 +31,7 @@ import eu.europa.ec.eudi.wallet.issue.openid4vci.OpenId4VciManager.Companion.TAG
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.AuthorizationSnapshot
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.IssuanceMetadata
 import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.StoredIssuerRegistration
+import eu.europa.ec.eudi.wallet.issue.openid4vci.reissue.recordReissuable
 import eu.europa.ec.eudi.wallet.logging.Logger
 import eu.europa.ec.eudi.wallet.registration.structuredIdentifier
 import eu.europa.ec.eudi.wallet.transactionLogging.producers.interactingPartyName
@@ -38,6 +39,7 @@ import eu.europa.ec.eudi.wallet.trust.IssuerTrustConfig
 import eu.europa.ec.eudi.wallet.trust.evaluateIssuerTrust
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.CancellationException
 import kotlinx.io.bytestring.ByteString
 import org.multipaz.storage.Storage
 import kotlin.coroutines.resume
@@ -136,14 +138,15 @@ internal class ProcessResponse(
                 issuedDocument to trustResult
             }.onSuccess { (document, trustResult) ->
                 issuedDocumentIds.add(document.id)
-                listener(IssueEvent.DocumentIssued(document, trustResult))
-                // Stored before returning, so a re-issuance started right after finds the tokens
-                storeIssuanceMetadata(
+                // Stored before the event, so a re-issuance started on it finds the tokens
+                val reissuable = storeIssuanceMetadata(
                     document.id,
                     unsignedDocument,
                     keyAliases,
                     outcome.selectedCredentialReusePolicy,
                 )
+                document.recordReissuable(reissuable, logger)
+                listener(IssueEvent.DocumentIssued(document, trustResult))
             }.onFailure { error ->
                 documentManager.deleteDocumentById(unsignedDocument.id)
                 listener(IssueEvent.DocumentFailed(unsignedDocument, error))
@@ -197,17 +200,19 @@ internal class ProcessResponse(
      * @param documentId The ID of the successfully issued document
      * @param unsignedDocument The unsigned document that was issued
      * @param keyAliases The PoP key aliases used for this document
+     * @return whether the metadata was stored with a refresh token, which a re-issuance needs;
+     *   `null` if cancelled, when whether it was stored is not known
      */
     private suspend fun storeIssuanceMetadata(
         documentId: DocumentId,
         unsignedDocument: UnsignedDocument,
         keyAliases: List<String>,
         selectedReusePolicy: eu.europa.ec.eudi.openid4vci.EudiReusePolicy? = null,
-    ) {
+    ): Boolean? {
 
         val refreshToken = authorizedRequest.refreshToken?.refreshToken
 
-        runCatching {
+        return runCatching {
             val credentialConfigurationId = requireNotNull(
                 documentToConfigurationMap[unsignedDocument]?.first?.configurationIdentifier?.value
             ) { "Credential configuration identifier not found for document" }
@@ -264,6 +269,7 @@ internal class ProcessResponse(
             table.insert(key = documentId, data = bytes)
 
             logger?.d(TAG, "Stored issuance metadata for document $documentId")
+            refreshToken != null
         }.onFailure { error ->
             // Log but don't fail the issuance if metadata storage fails
             logger?.log(
@@ -275,6 +281,6 @@ internal class ProcessResponse(
                     thrown = error
                 )
             )
-        }
+        }.getOrElse { if (it is CancellationException) null else false }
     }
 }

@@ -110,6 +110,21 @@ class IssuedDocument(
     val credentialPolicy: CreateDocumentSettings.CredentialPolicy
         get() = baseDocument.applicationMetadata.credentialPolicy
 
+    /**
+     * Whether the document can be re-issued without the user: its issuance kept what a
+     * re-issuance needs, including a refresh token. `null` for a document whose issuance did not
+     * record it.
+     */
+    val reissuable: Boolean?
+        get() = runCatching { baseDocument.applicationMetadata.reissuable }.getOrNull()
+
+    /** Records [reissuable]. */
+    suspend fun setReissuable(reissuable: Boolean) {
+        baseDocument.edit {
+            metadata = baseDocument.applicationMetadata.apply { setReissuable(reissuable) }
+        }
+    }
+
     companion object {
         const val NO_CREDENTIALS = "Credential not found"
     }

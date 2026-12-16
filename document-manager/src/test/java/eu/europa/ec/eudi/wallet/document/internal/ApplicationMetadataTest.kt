@@ -213,6 +213,25 @@ class ApplicationMetadataTest {
     }
 
     @Test
+    fun `reissuable is null until recorded and survives serialization`() {
+        val metadata = ApplicationMetadataImpl.create(
+            documentManagerId = testDocumentManagerId,
+            format = testFormat,
+            credentialPolicy = CreateDocumentSettings.CredentialPolicy.RotatingBatch(),
+        )
+        assertNull(metadata.reissuable)
+
+        listOf(false, true).forEach { reissuable ->
+            metadata.setReissuable(reissuable)
+            val restored = ApplicationMetadata.create(
+                documentId = testDocumentId,
+                serializedData = metadata.serialize(),
+            )
+            assertEquals(reissuable, restored.reissuable)
+        }
+    }
+
+    @Test
     fun `serialization and deserialization preserves all metadata`() {
         val metadata = ApplicationMetadataImpl.create(
             documentManagerId = testDocumentManagerId,
@@ -276,6 +295,7 @@ class ApplicationMetadataTest {
         )
         // The count that used to live in its own key is now read through the policy
         assertEquals(5, restored.initialCredentialsCount)
+        assertNull(restored.reissuable)
         assertEquals(testFormat, restored.format)
         assertEquals(testDocumentManagerId, restored.documentManagerId)
         assertEquals(testKeyAttestation, restored.keyAttestation)
