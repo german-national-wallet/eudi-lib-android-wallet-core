@@ -515,6 +515,7 @@ internal class IssuerCreator(
             proofs = issuanceProofProfile.toProofsConfig(),
             issuerMetadataPolicy = walletInitiatedMetadataPolicy,
             registrationCertificatePolicy = registrationCertificatePolicy,
+            authResponseIssChecking = authResponseIssChecking,
         )
     }
     private suspend fun OpenId4VciManager.Config.toOpenId4VCIConfigWithAttestation(
@@ -638,6 +639,7 @@ internal class IssuerCreator(
             },
             proofs = issuanceProofProfile.toProofsConfig(),
             issuerMetadataPolicy = walletInitiatedMetadataPolicy,
+            authResponseIssChecking = authResponseIssChecking,
         )
     }
 }
